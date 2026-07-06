@@ -1,1027 +1,1057 @@
-# End-to-End Data Pipeline: Batch ETL & Real-Time CDC
+# Library Project - Batch ETL va Realtime CDC Pipeline
 
-A comprehensive data engineering project demonstrating both **batch ETL processing** (Bronze-Silver-Gold architecture) and **real-time Change Data Capture (CDC)** using Apache Spark, Kafka, Debezium, and MinIO.
+Project nay minh hoa mot he thong data engineering gom 2 luong doc lap:
 
-## 📋 Table of Contents
+1. **Batch ETL**: MySQL -> Spark -> MinIO theo Bronze/Silver/Gold.
+2. **Realtime CDC**: MySQL binlog -> Debezium -> Kafka -> Python consumers -> Redis -> Kafka `order_final`.
 
-- [Overview](#overview)
-- [Architecture](#architecture)
-- [Technologies](#technologies)
-- [Prerequisites](#prerequisites)
-- [Project Structure](#project-structure)
-- [Setup & Installation](#setup--installation)
+Batch dung de tao data warehouse. Realtime CDC dung de bat order moi gan realtime.
+
+---
+
+## Muc Luc
+
+- [Mental Model](#mental-model)
+- [Thanh Phan He Thong](#thanh-phan-he-thong)
+- [Kien Truc Tong Quan](#kien-truc-tong-quan)
+- [Cau Truc Thu Muc](#cau-truc-thu-muc)
+- [Cach Chay Tu Dau](#cach-chay-tu-dau)
 - [Batch ETL Pipeline](#batch-etl-pipeline)
-- [Real-Time CDC Pipeline](#real-time-cdc-pipeline)
-- [Monitoring & Verification](#monitoring--verification)
-- [Data Flow](#data-flow)
-- [Troubleshooting](#troubleshooting)
-- [Performance Metrics](#performance-metrics)
+- [Realtime CDC Pipeline](#realtime-cdc-pipeline)
+- [DBeaver va UI](#dbeaver-va-ui)
+- [Kiem Tra Va Debug](#kiem-tra-va-debug)
+- [Reset Du Lieu](#reset-du-lieu)
+- [Loi Thuong Gap](#loi-thuong-gap)
 
 ---
 
-## 🎯 Overview
+## Mental Model
 
-This project implements a production-ready data pipeline with two main components:
+Ngan gon:
 
-1. **Batch ETL Processing**: Medallion architecture (Bronze → Silver → Gold) for data warehousing
-2. **Real-Time CDC**: Event-driven processing with zero-duplicate guarantee using atomic locks
-
-### Key Features
-
-- ✅ **Batch ETL**: Incremental data ingestion from MySQL to MinIO with Spark
-- ✅ **Star Schema**: Dimensional modeling with fact and dimension tables
-- ✅ **Real-Time CDC**: MySQL change capture with Debezium and Kafka
-- ✅ **Zero Duplicates**: Redis atomic locks for idempotent processing
-- ✅ **Scalable**: Multi-worker architecture with parallel processing
-- ✅ **Monitoring**: Comprehensive logging and metrics collection
-
-### Use Cases
-
-- **E-commerce Order Processing**: Track orders, order details, customers, and payment methods
-- **Data Warehousing**: Historical data analysis with star schema
-- **Real-Time Analytics**: Immediate insights on order completion events
-
----
-
-## 🏗️ Architecture
-
-### Overall System Architecture
-
-```
-┌─────────────────────────────────────────────────────────────────────────┐
-│                         DATA SOURCES                                     │
-│                         MySQL Database                                   │
-│              (orders, order_details, customers, payment_method)          │
-└────────────┬────────────────────────────────────────┬───────────────────┘
-             │                                        │
-             │ Batch ETL                              │ Real-Time CDC
-             │ (Spark JDBC)                           │ (Debezium)
-             ▼                                        ▼
-┌────────────────────────────┐         ┌──────────────────────────────────┐
-│   BATCH ETL PIPELINE        │         │   REAL-TIME CDC PIPELINE         │
-│   ────────────────────      │         │   ──────────────────────         │
-│   1. Bronze Layer (Raw)     │         │   1. Debezium Connector          │
-│      ├─ MySQL → MinIO       │         │      ├─ Binlog capture           │
-│      ├─ Partitioned data    │         │      └─ Kafka topics             │
-│      └─ Full/Incremental    │         │                                  │
-│                             │         │   2. Kafka Streams               │
-│   2. Silver Layer (Cleaned) │         │      ├─ mysql.project_db.orders  │
-│      ├─ Deduplication       │         │      └─ mysql.project_db.        │
-│      ├─ Data quality        │         │         order_details            │
-│      └─ Window functions    │         │                                  │
-│                             │         │   3. Python Consumers            │
-│   3. Gold Layer (Curated)   │         │      ├─ order.py (2 workers)     │
-│      ├─ Star schema         │         │      │   └─ Cache to Redis       │
-│      ├─ Dim tables          │         │      └─ order_details.py         │
-│      └─ Fact tables         │         │          (3 workers)             │
-│                             │         │          └─ Atomic locks          │
-└────────────┬───────────────┘         └──────────────┬───────────────────┘
-             │                                        │
-             ▼                                        ▼
-┌────────────────────────────┐         ┌──────────────────────────────────┐
-│   MinIO Object Storage      │         │   Redis Cache + Locks            │
-│   ├─ bronze/                │         │   ├─ db=0: Static lookups        │
-│   ├─ silver/                │         │   ├─ db=1: Order cache (TTL)     │
-│   └─ gold/                  │         │   └─ db=2: Atomic locks          │
-│       ├─ dimensions/        │         └──────────────────────────────────┘
-│       └─ facts/             │                      │
-└─────────────────────────────┘                      ▼
-                                        ┌──────────────────────────────────┐
-                                        │   Kafka Topic: order_final       │
-                                        │   (Completed orders)             │
-                                        └──────────────────────────────────┘
+```txt
+MySQL = source database
+Airflow = scheduler crawl books
+Debezium = doc MySQL binlog
+Kafka = event bus
+Python consumers = xu ly realtime logic
+Redis = state tam + dedup
+Spark = batch transform engine
+MinIO = data lake luu Parquet
+Bronze = raw
+Silver = cleaned
+Gold = analytics/star schema
 ```
 
-### Batch ETL - Medallion Architecture
+Batch flow:
 
-```
-┌─────────────┐     ┌─────────────┐     ┌─────────────┐
-│   BRONZE    │────▶│   SILVER    │────▶│    GOLD     │
-│  Raw Data   │     │   Cleaned   │     │ Star Schema │
-└─────────────┘     └─────────────┘     └─────────────┘
-      │                   │                     │
-      │                   │                     │
-   MySQL              Dedup +              Dimensions:
-   JDBC              Quality              - dim_customer
-   Full/              Checks              - dim_payment_method
-   Incr                                   - dim_product
-                                          - dim_date
-                                          
-                                          Facts:
-                                          - fact_orders
-                                          - fact_order_products
+```txt
+MySQL -> Spark Bronze -> Spark Silver -> Spark Gold -> MinIO
 ```
 
-### Real-Time CDC Flow
+Realtime flow:
 
+```txt
+MySQL binlog -> Debezium -> Kafka CDC topics -> Python consumers -> Redis -> Kafka order_final
 ```
-MySQL Binlog
-     │
-     ▼
-Debezium Connector
-     │
-     ├─ mysql.project_db.orders ─────────────┐
-     │                                        │
-     └─ mysql.project_db.order_details       │
-                    │                         │
-                    │                         ▼
-                    │                   order.py (2 workers)
-                    │                         │
-                    │                         ▼
-                    │                   Redis Cache (db=1)
-                    │                   {order_id: {customer_id,
-                    │                              payment_method_id,
-                    │                              num_products}}
-                    ▼                         │
-              order_details.py                │
-              (3 workers)                     │
-                    │                         │
-                    ├─ Read cache ◀───────────┘
-                    │
-                    ├─ Verify completion
-                    │
-                    ├─ Atomic lock check
-                    │  (Redis SET NX)
-                    │
-                    └─ Produce to order_final
-                       (if complete & not locked)
+
+Batch va realtime **khong can chay cung luc**.
+
+Neu muon CDC bat dung order moi:
+
+```txt
+Start Debezium + consumers truoc -> generate/insert orders sau
 ```
 
 ---
 
-## 🛠️ Technologies
+## Thanh Phan He Thong
 
-### Core Technologies
-
-| Component | Technology | Version | Purpose |
-|-----------|-----------|---------|---------|
-| **Data Source** | MySQL | 8.0 | Transactional database |
-| **Batch Processing** | Apache Spark | 3.5.0 | Distributed data processing |
-| **Stream Processing** | Apache Kafka | 7.5.0 | Event streaming platform |
-| **CDC** | Debezium | 2.5 | Change Data Capture |
-| **Object Storage** | MinIO | Latest | S3-compatible storage |
-| **Cache & Locks** | Redis | Latest | In-memory data store |
-| **Orchestration** | Docker Compose | - | Container orchestration |
-| **Language** | Python | 3.x | Consumer applications |
-
-### Python Dependencies
-
-```
-pyspark==3.5.0
-kafka-python==2.0.2
-redis==5.0.0
-mysql-connector-python==8.0.33
-```
-
-### Infrastructure Components
-
-- **Zookeeper**: Kafka coordination
-- **Kafka Connect**: Debezium connector hosting
-- **Spark Master & Workers**: Distributed processing
-- **Airflow** (Optional): Workflow orchestration
+| Component | Container | Port | Vai tro |
+| --- | --- | --- | --- |
+| MySQL | `mysql-db` | `3306` | Source database |
+| Zookeeper | `zookeeper` | `2181` | Kafka coordination |
+| Kafka broker 1 | `kafka-broker` | `9092`, `9093` | Kafka broker |
+| Kafka broker 2 | `kafka-broker-2` | `9094`, `9095` | Kafka broker |
+| Kafka Connect | `kafka-connect` | `8083` | Chay Debezium connector |
+| Redis | `redis-cache` | `6379` | Cache + dedup realtime |
+| MinIO | `minio-storage` | `9000`, `9001` | S3-compatible data lake |
+| Spark master | `spark-master` | `7077`, `8080` | Spark cluster master |
+| Spark worker | `spark-worker` | `8081` | Spark executor worker |
+| Airflow webserver | `airflow-webserver` | `8082` | Airflow UI |
+| Airflow scheduler | `airflow-scheduler` | - | Schedule DAG |
+| Kafka UI | `kafka-ui` | `8084` | Xem Kafka topics |
 
 ---
 
-## ✅ Prerequisites
+## Kien Truc Tong Quan
 
-### System Requirements
-
-- **OS**: Windows 10/11, Linux, or macOS
-- **RAM**: Minimum 8GB (16GB recommended)
-- **CPU**: 4 cores minimum (8 cores recommended)
-- **Disk**: 20GB free space
-- **Docker**: Version 20.10+
-- **Docker Compose**: Version 2.0+
-
-### Software Installation
-
-1. **Docker Desktop**
-   ```bash
-   # Download from https://www.docker.com/products/docker-desktop
-   # Verify installation
-   docker --version
-   docker-compose --version
-   ```
-
-2. **Python 3.x**
-   ```bash
-   # Verify installation
-   python --version
-   pip --version
-   ```
-
-3. **Git** (optional, for cloning)
-   ```bash
-   git --version
-   ```
+```txt
+                       +------------------+
+                       |      MySQL       |
+                       | project_db       |
+                       | books            |
+                       | customers        |
+                       | payment_method   |
+                       | orders           |
+                       | order_details    |
+                       +--------+---------+
+                                |
+             +------------------+------------------+
+             |                                     |
+             v                                     v
+   +---------------------+              +---------------------+
+   | Batch ETL           |              | Realtime CDC        |
+   | Spark JDBC          |              | Debezium            |
+   +----------+----------+              +----------+----------+
+              |                                    |
+              v                                    v
+   +---------------------+              +---------------------+
+   | MinIO               |              | Kafka topics        |
+   | bronze              |              | mysql.project_db.*  |
+   | silver              |              +----------+----------+
+   | gold                |                         |
+   +---------------------+                         v
+                                      +------------------------+
+                                      | Python consumers       |
+                                      | order.py               |
+                                      | order_details.py       |
+                                      +-----------+------------+
+                                                  |
+                                                  v
+                                      +------------------------+
+                                      | Redis                  |
+                                      | order_info:*           |
+                                      | ordered_products:*     |
+                                      | order_status:*         |
+                                      +-----------+------------+
+                                                  |
+                                                  v
+                                      +------------------------+
+                                      | Kafka order_final      |
+                                      +------------------------+
+```
 
 ---
 
-## 📁 Project Structure
+## Cau Truc Thu Muc
 
-```
-Project13-12/
-├── docker-compose.yml              # Container orchestration
-├── requirements.txt                # Python dependencies
-├── README.md                       # This file
-├── QUICKSTART.md                  # Quick start guide
-│
-├── init-scripts/                   # Database initialization
-│   ├── 01_init.sql                # MySQL schema and seed data
-│   └── run.txt                    # Complete command reference
-│
-├── data/                          # CSV data files
-│   ├── customers.csv              # Customer master data
-│   └── payment_method.csv         # Payment method lookup
-│
+```txt
+.
+├── docker-compose.yml
+├── requirements.txt
+├── .env.example
+├── data/
+│   ├── customers.csv
+│   └── payment_method.csv
+├── init-scripts/
+│   ├── 01_init.sql
+│   └── run.md
+├── airflow/
+│   └── dags/
+│       └── openlibrary_dag.py
 ├── scripts/
-│   ├── batch/                     # Batch ETL scripts
-│   │   ├── bronze_layer.py        # Raw data ingestion (MySQL → MinIO)
-│   │   ├── silver_layer.py        # Data cleaning & deduplication
-│   │   └── gold_layer.py          # Star schema creation
-│   │
-│   ├── real-time/                 # Real-time CDC scripts
-│   │   ├── kafka_handler.py       # Kafka producer/consumer wrapper
-│   │   ├── order.py               # Order info caching (2 workers)
-│   │   ├── order_details.py       # Order completion processing (3 workers)
-│   │   ├── mysql-src-connector.json  # Debezium connector config
-│   │   └── QUICKSTART.md          # Real-time quick start
-│   │
-│   └── database/                  # Database utilities
-│       ├── generate_orders.py     # Generate sample orders
-│       └── load_file.py           # Load CSV to MySQL
-│
-├── logs/                          # Application logs
-│   ├── bronze_layer.log
-│   ├── silver_layer.log
-│   ├── gold_layer.log
-│   └── real-time.log
-│
-└── jars/                          # Java dependencies
-    └── debezium/                  # Debezium connector JARs
+│   ├── crawl-data/
+│   │   ├── crawl_openlibrary.py
+│   │   ├── db_helper.py
+│   │   └── checkpoint.py
+│   ├── database/
+│   │   ├── load_file.py
+│   │   └── generate_orders.py
+│   ├── batch/
+│   │   ├── bronze_layer.py
+│   │   ├── silver_layer.py
+│   │   └── gold_layer.py
+│   ├── real-time/
+│   │   ├── mysql-src-connector.json
+│   │   ├── kafka_handler.py
+│   │   ├── order.py
+│   │   └── order_details.py
+│   └── utils.py
+├── tests/
+│   └── test_regressions.py
+├── logs/
+└── checkpoints/
 ```
 
 ---
 
-## 🚀 Setup & Installation
+## Cach Chay Tu Dau
 
-### Step 1: Clone Repository (or create project structure)
+Tat ca command ben duoi chay trong PowerShell tai root project:
 
-```bash
-# If cloning from repository
-git clone <repository-url>
-cd Project13-12
-
-# Or create manually
-mkdir Project13-12
-cd Project13-12
+```powershell
+cd D:\Data\Library_project
 ```
 
-### Step 2: Start Docker Containers
+### 1. Cai Python dependencies
 
-```bash
-# Start all services
-docker-compose up -d
-
-# Verify all containers are running
-docker ps
-
-# Expected containers:
-# - mysql-db
-# - kafka-broker
-# - zookeeper
-# - kafka-connect
-# - spark-master
-# - spark-worker-1
-# - spark-worker-2
-# - minio-storage
-# - redis-cache
+```powershell
+python -m pip install -r requirements.txt
 ```
 
-### Step 3: Initialize MySQL Database
+### 2. Start Docker stack
 
-```bash
-# Load initial schema and data
-docker exec -i mysql-db mysql -uadmin -padmin project_db < init-scripts/01_init.sql
-
-# Verify tables created
-docker exec mysql-db mysql -uadmin -padmin project_db -e "SHOW TABLES;"
-
-# Expected output:
-# +----------------------+
-# | Tables_in_project_db |
-# +----------------------+
-# | customers            |
-# | order_details        |
-# | orders               |
-# | payment_method       |
-# +----------------------+
+```powershell
+docker compose up -d
 ```
 
-### Step 4: Install Python Dependencies
+Check:
 
-```bash
-# Create virtual environment (recommended)
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
-
-# Install dependencies
-pip install -r requirements.txt
+```powershell
+docker compose ps
 ```
 
-### Step 5: Grant MySQL Privileges for CDC
+### 3. Check Kafka Connect
 
-```bash
-# Required for Debezium CDC
-docker exec mysql-db mysql -uroot -prootpassword -e "GRANT RELOAD, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'admin'@'%'; FLUSH PRIVILEGES;"
+```powershell
+curl.exe http://localhost:8083/connectors
+```
 
-# Verify privileges
-docker exec mysql-db mysql -uroot -prootpassword -e "SHOW GRANTS FOR 'admin'@'%';"
+Neu chua co connector:
+
+```powershell
+curl.exe -X POST http://localhost:8083/connectors -H "Content-Type: application/json" --data-binary "@scripts/real-time/mysql-src-connector.json"
+```
+
+Check status:
+
+```powershell
+curl.exe http://localhost:8083/connectors/mysql-source-connector/status
+```
+
+Phai thay:
+
+```txt
+connector RUNNING
+```
+
+### 4. Cap quyen MySQL cho Debezium
+
+Chay lenh nay neu connector bi loi privilege:
+
+```powershell
+docker exec mysql-db mysql -uroot -padmin -e "GRANT RELOAD, FLUSH_TABLES, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'admin'@'%'; FLUSH PRIVILEGES;"
+```
+
+Restart connector:
+
+```powershell
+curl.exe -X POST http://localhost:8083/connectors/mysql-source-connector/restart
+```
+
+### 5. Load customers va payment methods
+
+```powershell
+$env:MYSQL_HOST='localhost'
+python scripts/database/load_file.py
+```
+
+### 6. Crawl/load books
+
+Airflow DAG:
+
+```powershell
+docker exec -it airflow-webserver airflow dags trigger openlibrary_crawler
+```
+
+Quan trong:
+- Neu `openlibrary.org` bi timeout, khong co data sach that.
+- Project hien tai mac dinh **khong force offline** de tranh ghi `Offline Book ...` gia.
+- Neu muon test offline, set `OPENLIBRARY_FORCE_OFFLINE=true` trong `.env` roi restart Airflow.
+
+Test OpenLibrary tu container:
+
+```powershell
+docker exec airflow-webserver python -c "import urllib.request; print(urllib.request.urlopen('https://openlibrary.org/search.json?q=fiction&limit=1&offset=0', timeout=20).status)"
+```
+
+Neu tra `200`, co the crawl data that.
+
+### 7. Generate orders
+
+Chi generate sau khi `books`, `customers`, `payment_method` da co data.
+
+```powershell
+$env:MYSQL_HOST='localhost'
+$env:MAX_ORDERS='1000'
+$env:ORDER_SLEEP_SECONDS='0'
+python scripts/database/generate_orders.py
+```
+
+Check MySQL:
+
+```powershell
+docker exec mysql-db mysql -uadmin -padmin project_db -e "SELECT COUNT(*) AS books FROM books; SELECT COUNT(*) AS customers FROM customers; SELECT COUNT(*) AS payment_method FROM payment_method; SELECT COUNT(*) AS orders FROM orders; SELECT COUNT(*) AS order_details FROM order_details;"
+```
+
+### 8. Run batch ETL
+
+Khong chay batch bang `python scripts/batch/*.py` tren Windows.
+
+Chay trong Spark container:
+
+```powershell
+docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/bronze_layer.py
+```
+
+```powershell
+docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/silver_layer.py
+```
+
+```powershell
+docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/gold_layer.py
+```
+
+### 9. Run realtime consumers
+
+Mo terminal PowerShell 1:
+
+```powershell
+$env:KAFKA_BOOTSTRAP='localhost:9093,localhost:9095'
+$env:REDIS_HOST='localhost'
+python scripts/real-time/order.py
+```
+
+Mo terminal PowerShell 2:
+
+```powershell
+$env:KAFKA_BOOTSTRAP='localhost:9093,localhost:9095'
+$env:REDIS_HOST='localhost'
+python scripts/real-time/order_details.py
+```
+
+Neu dung CMD, dung `set`, khong dung `$env`:
+
+```cmd
+set KAFKA_BOOTSTRAP=localhost:9093,localhost:9095
+set REDIS_HOST=localhost
+python scripts/real-time/order_details.py
+```
+
+### 10. Test realtime bang order moi
+
+Sau khi Debezium va consumers da chay, insert order moi:
+
+```powershell
+docker exec mysql-db mysql -uadmin -padmin project_db -e "SET @oid=UUID(); INSERT INTO orders (id, timestamp, customer_id, store_id, payment_method_id, num_products) VALUES (@oid, NOW(), 1, 1, 1, 2); INSERT INTO order_details (order_id, product_id, quantity, subtotal, is_suggestion) VALUES (@oid, 1, 1, 13.82, false), (@oid, 2, 2, 27.66, false); SELECT @oid AS test_order_id;"
+```
+
+Check output:
+
+```powershell
+docker exec kafka-broker kafka-run-class kafka.tools.GetOffsetShell --broker-list localhost:9092 --topic order_final --time -1
+```
+
+Xem messages:
+
+```powershell
+docker exec kafka-broker kafka-console-consumer --bootstrap-server localhost:9092 --topic order_final --from-beginning --max-messages 5
 ```
 
 ---
 
-## 📊 Batch ETL Pipeline
+## Batch ETL Pipeline
 
-### Overview
+Batch ETL xu ly du lieu theo lo. No doc MySQL tai mot thoi diem va ghi data lake tren MinIO.
 
-The batch ETL pipeline implements a **Medallion Architecture** with three layers:
+### Source tables
 
-1. **Bronze Layer**: Raw data ingestion from MySQL to MinIO
-2. **Silver Layer**: Data cleaning, deduplication, and quality checks
-3. **Gold Layer**: Star schema with dimension and fact tables
-
-### Copy Scripts to Spark Container
-
-```bash
-# Create directory
-docker exec -u root spark-master mkdir -p /opt/spark-apps
-
-# Copy ETL scripts
-docker cp scripts/batch/bronze_layer.py spark-master:/opt/spark-apps/
-docker cp scripts/batch/silver_layer.py spark-master:/opt/spark-apps/
-docker cp scripts/batch/gold_layer.py spark-master:/opt/spark-apps/
-
-# Create logs directory
-docker exec -u root spark-master mkdir -p /opt/logs
-docker exec -u root spark-master chown -R spark:spark /opt/logs
+```txt
+books
+customers
+payment_method
+orders
+order_details
 ```
 
-### Run Bronze Layer
+### Bronze Layer
 
-```bash
-# Ingest raw data from MySQL to MinIO (s3a://bronze/)
-docker exec spark-master /opt/spark/bin/spark-submit \
-  --master spark://spark-master:7077 \
-  --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 \
-  /opt/spark-apps/bronze_layer.py
+File:
+
+```txt
+scripts/batch/bronze_layer.py
 ```
 
-**Output**:
-- `s3a://bronze/orders/` - 25,000 records
-- `s3a://bronze/order_details/` - 47,089 records
-- `s3a://bronze/customers/` - 1,000,000 records
-- `s3a://bronze/payment_method/` - 12 records
+Input:
 
-**Features**:
-- Partitioning by year/month/day
-- Full load on first run
-- Incremental load on subsequent runs (based on timestamp)
-
-### Run Silver Layer
-
-```bash
-# Clean and deduplicate data (Bronze → Silver)
-docker exec spark-master /opt/spark/bin/spark-submit \
-  --master spark://spark-master:7077 \
-  --packages org.apache.hadoop:hadoop-aws:3.3.4 \
-  /opt/spark-apps/silver_layer.py
+```txt
+MySQL
 ```
 
-**Output**:
-- `s3a://silver/orders/` - Deduplicated orders
-- `s3a://silver/order_details/` - Deduplicated order details
-- `s3a://silver/customers/` - Cleaned customer data
-- `s3a://silver/payment_method/` - Validated payment methods
+Output:
 
-**Operations**:
-- Window functions for deduplication
-- Data quality validation
-- Null handling
-- Type conversions
-
-### Run Gold Layer
-
-```bash
-# Create star schema (Silver → Gold)
-docker exec spark-master /opt/spark/bin/spark-submit \
-  --master spark://spark-master:7077 \
-  --packages org.apache.hadoop:hadoop-aws:3.3.4 \
-  /opt/spark-apps/gold_layer.py
+```txt
+s3a://bronze/orders
+s3a://bronze/order_details
+s3a://bronze/customers
+s3a://bronze/payment_method
+s3a://bronze/books
 ```
 
-**Output - Dimension Tables**:
-- `s3a://gold/dimensions/dim_customer/` - Customer dimension
-- `s3a://gold/dimensions/dim_payment_method/` - Payment method dimension
-- `s3a://gold/dimensions/dim_product/` - Product dimension
-- `s3a://gold/dimensions/dim_date/` - Date dimension
+Vai tro:
+- Copy raw data tu MySQL sang MinIO.
+- Them metadata:
 
-**Output - Fact Tables**:
-- `s3a://gold/facts/fact_orders/` - Order facts (partitioned by order_date_id)
-- `s3a://gold/facts/fact_order_products/` - Order-product relationships
+```txt
+bronze_ingestion_time
+bronze_source
+month
+```
 
-**Star Schema Benefits**:
-- Optimized for analytical queries
-- Denormalized for performance
-- Partitioned for efficient scans
-- SCD Type 1 dimensions
+### Silver Layer
+
+File:
+
+```txt
+scripts/batch/silver_layer.py
+```
+
+Input:
+
+```txt
+s3a://bronze/...
+```
+
+Output:
+
+```txt
+s3a://silver/orders
+s3a://silver/order_details
+s3a://silver/customers
+s3a://silver/payment_method
+```
+
+Vai tro:
+- Dedupe.
+- Clean schema.
+- Rename ID cho ro nghia.
+- Giu `quantity` va `subtotal` that.
+
+Schema quan trong:
+
+```txt
+orders.id -> orders.order_id
+customers.id -> customers.customer_id
+payment_method.id -> payment_method.payment_method_id
+order_details.id -> order_details.order_detail_id
+```
+
+### Gold Layer
+
+File:
+
+```txt
+scripts/batch/gold_layer.py
+```
+
+Output dimensions:
+
+```txt
+s3a://gold/dimensions/dim_customer
+s3a://gold/dimensions/dim_payment_method
+s3a://gold/dimensions/dim_product
+s3a://gold/dimensions/dim_date
+```
+
+Output facts:
+
+```txt
+s3a://gold/facts/fact_orders
+s3a://gold/facts/fact_order_products
+```
+
+`fact_orders` gom theo order:
+
+```txt
+order_id
+customer_id
+payment_method_id
+order_date_id
+product_count
+expected_products
+quantity_ordered
+order_status
+created_timestamp
+fact_created_at
+```
+
+`total_amount` tinh tu:
+
+```txt
+sum(order_details.subtotal)
+```
+
+`quantity_ordered` tinh tu:
+
+```txt
+sum(order_details.quantity)
+```
 
 ---
 
-## ⚡ Real-Time CDC Pipeline
+## Realtime CDC Pipeline
 
-### Overview
+Realtime CDC bat thay doi moi tu MySQL.
 
-The real-time CDC pipeline captures MySQL changes using **Debezium** and processes them with **Python consumers** to achieve:
+```txt
+MySQL binlog -> Debezium -> Kafka -> Python consumers -> Redis -> Kafka order_final
+```
 
-- **Zero-duplicate guarantee** using Redis atomic locks
-- **Exactly-once semantics** for order completion events
-- **Multi-worker parallel processing** for high throughput
+### Can chay cung luc cai gi?
 
-### Architecture Components
+De bat CDC dung, can chay:
 
-1. **Debezium MySQL Connector**: Captures binlog changes
-2. **Kafka Topics**: Streams CDC events
-3. **order.py**: Caches order metadata to Redis (2 workers)
-4. **order_details.py**: Processes order details and triggers completion (3 workers)
-5. **Redis**: Provides cache and atomic locks
+```txt
+MySQL
+Kafka
+Kafka Connect / Debezium connector
+Redis
+order.py
+order_details.py
+```
 
-### Step 1: Create Debezium Connector
+Batch khong can chay cung realtime.
 
-```bash
-# Check existing connectors
-curl http://localhost:8083/connectors
+Thu tu dung:
 
-# Create MySQL CDC connector
-curl -X POST http://localhost:8083/connectors -H "Content-Type: application/json" -d '{
-  "name": "mysql-connector",
-  "config": {
-    "connector.class": "io.debezium.connector.mysql.MySqlConnector",
-    "tasks.max": "1",
-    "database.hostname": "mysql-db",
-    "database.port": "3306",
-    "database.user": "admin",
-    "database.password": "admin",
-    "database.server.id": "184054",
-    "database.server.name": "mysql",
-    "database.include.list": "project_db",
-    "table.include.list": "project_db.orders,project_db.order_details,project_db.customers,project_db.payment_method",
-    "database.history.kafka.bootstrap.servers": "kafka-broker:9092",
-    "database.history.kafka.topic": "schema-changes.project_db",
-    "snapshot.mode": "initial",
-    "topic.prefix": "mysql"
+```txt
+Start Debezium + consumers truoc -> generate/insert orders sau
+```
+
+### Debezium lam gi?
+
+Debezium doc MySQL binlog.
+
+Connector:
+
+```txt
+mysql-source-connector
+```
+
+Config:
+
+```txt
+scripts/real-time/mysql-src-connector.json
+```
+
+No doc 2 tables:
+
+```txt
+project_db.orders
+project_db.order_details
+```
+
+Va ghi ra Kafka topics:
+
+```txt
+mysql.project_db.orders
+mysql.project_db.order_details
+```
+
+### Debezium message
+
+Message co dang:
+
+```json
+{
+  "payload": {
+    "before": null,
+    "after": {
+      "id": "order-id",
+      "customer_id": 1,
+      "payment_method_id": 1,
+      "num_products": 2
+    },
+    "op": "c"
   }
-}'
-
-# Check connector status (wait for snapshotCompleted: true)
-curl http://localhost:8083/connectors/mysql-connector/status
+}
 ```
 
-### Step 2: Verify CDC Topics
+`op`:
 
-```bash
-# List all Kafka topics
+```txt
+c = create/insert
+u = update
+r = snapshot/read
+```
+
+### `order.py`
+
+Consumes:
+
+```txt
+mysql.project_db.orders
+```
+
+Consumer group:
+
+```txt
+order_info_tracker
+```
+
+Vai tro:
+- Doc order metadata.
+- Luu Redis hash:
+
+```txt
+order_info:{order_id}
+```
+
+Gia tri:
+
+```txt
+customer_id
+payment_method_id
+num_products
+```
+
+`order.py` khong emit `order_final`.
+
+### `order_details.py`
+
+Consumes:
+
+```txt
+mysql.project_db.order_details
+```
+
+Consumer group:
+
+```txt
+order_products_tracker
+```
+
+Vai tro:
+- Doc product trong order.
+- Add product vao Redis set:
+
+```txt
+ordered_products:{order_id}
+```
+
+Sau moi product, check:
+
+```txt
+len(ordered_products:{order_id}) == order_info:{order_id}.num_products
+```
+
+Neu bang nhau, order complete.
+
+### Redis keys
+
+```txt
+order_info:{order_id}
+ordered_products:{order_id}
+order_status:{order_id}
+```
+
+`order_status:{order_id}` dung de dedup:
+
+```txt
+emitting
+completed
+```
+
+Flow dedup:
+
+```txt
+SETNX order_status:{order_id} emitting
+send order_final
+set order_status:{order_id} completed
+```
+
+Neu worker khac thay key da ton tai, no khong emit nua.
+
+### `order_final`
+
+Topic output:
+
+```txt
+order_final
+```
+
+Message mau:
+
+```json
+{
+  "order_id": "69339232-7905-11f1-a1f4-7a7e11b212fe",
+  "customer_id": "1",
+  "payment_method_id": "1",
+  "product_ids": ["1", "2"]
+}
+```
+
+No nghia la:
+
+```txt
+Order nay da du order metadata va du product details.
+```
+
+---
+
+## DBeaver Va UI
+
+### DBeaver - MySQL
+
+Config:
+
+```txt
+Database: MySQL
+Host: localhost
+Port: 3306
+Database: project_db
+Username: admin
+Password: admin
+```
+
+Tables thay trong DBeaver:
+
+```txt
+books
+customers
+payment_method
+orders
+order_details
+```
+
+SQL hay dung:
+
+```sql
+SHOW TABLES;
+SELECT COUNT(*) FROM books;
+SELECT COUNT(*) FROM customers;
+SELECT COUNT(*) FROM payment_method;
+SELECT COUNT(*) FROM orders;
+SELECT COUNT(*) FROM order_details;
+```
+
+Luu y:
+- Bronze/Silver/Gold khong nam trong MySQL.
+- Chung la Parquet files tren MinIO.
+- DBeaver MySQL khong thay `bronze`, `silver`, `gold`.
+
+### MinIO UI
+
+```txt
+URL: http://localhost:9001
+Username: admin
+Password: admin123
+```
+
+Buckets:
+
+```txt
+bronze
+silver
+lookup-data
+order-info
+```
+
+### Airflow UI
+
+```txt
+URL: http://localhost:8082
+Username: admin
+Password: admin
+```
+
+DAG:
+
+```txt
+openlibrary_crawler
+```
+
+### Kafka UI
+
+```txt
+URL: http://localhost:8084
+```
+
+### Spark UI
+
+```txt
+URL: http://localhost:8080
+```
+
+---
+
+## Kiem Tra Va Debug
+
+### Check services
+
+```powershell
+docker compose ps
+```
+
+### Check connector
+
+```powershell
+curl.exe http://localhost:8083/connectors/mysql-source-connector/status
+```
+
+### Check Kafka topics
+
+```powershell
 docker exec kafka-broker kafka-topics --bootstrap-server localhost:9092 --list
-
-# Expected topics:
-# - mysql.project_db.orders
-# - mysql.project_db.order_details
-# - mysql.project_db.customers
-# - mysql.project_db.payment_method
-
-# Check message counts
-docker exec kafka-broker kafka-run-class kafka.tools.GetOffsetShell \
-  --broker-list localhost:9092 \
-  --topic mysql.project_db.orders \
-  --time -1
-
-# Expected: mysql.project_db.orders:0:25000
 ```
 
-### Step 3: Run Python Consumers
+### Check Kafka offsets
 
-#### Terminal 1: Start order.py
-
-```bash
-cd scripts/real-time
-python order.py
+```powershell
+docker exec kafka-broker kafka-run-class kafka.tools.GetOffsetShell --broker-list localhost:9092 --topic mysql.project_db.orders --time -1
+docker exec kafka-broker kafka-run-class kafka.tools.GetOffsetShell --broker-list localhost:9092 --topic mysql.project_db.order_details --time -1
+docker exec kafka-broker kafka-run-class kafka.tools.GetOffsetShell --broker-list localhost:9092 --topic order_final --time -1
 ```
 
-**What it does**:
-- Consumes from `mysql.project_db.orders` topic
-- Caches order metadata to Redis db=1:
-  - Key: `order:{order_id}`
-  - Value: `{customer_id, payment_method_id, num_products}`
-  - TTL: 120 seconds
-- Runs 2 parallel workers
-- Consumer group: `order-consumer-group`
+### Consume `order_final`
 
-**Log output**:
-```
-2026-01-10 22:24:49 - INFO - order - [ORDER_CACHED] fff89e2e-2ed8-41d1-a9ac-958b4e98e936 - customer: 999034, products: 4
+```powershell
+docker exec kafka-broker kafka-console-consumer --bootstrap-server localhost:9092 --topic order_final --from-beginning --max-messages 5
 ```
 
-#### Terminal 2: Start order_details.py
+### Check Redis
 
-```bash
-cd scripts/real-time
-python order_details.py
+```powershell
+docker exec redis-cache redis-cli -n 1 KEYS "order_info:*"
+docker exec redis-cache redis-cli -n 1 KEYS "ordered_products:*"
+docker exec redis-cache redis-cli -n 1 KEYS "order_status:*"
 ```
 
-**What it does**:
-- Consumes from `mysql.project_db.order_details` topic
-- Retrieves cached order info from Redis
-- Verifies order completion (all products received)
-- Uses Redis atomic locks to prevent duplicates:
-  - Lock key: `order_trigger_lock:{order_id}`
-  - TTL: 10 seconds
-  - Mechanism: `SET NX` (set if not exists)
-- Produces completed orders to `order_final` topic
-- Runs 3 parallel workers
-- Consumer group: `order-details-consumer-group`
+### Check MySQL counts
 
-**Log output**:
-```
-2026-01-10 22:30:15 - INFO - order_details - [ORDER_TRIGGERED] abc123... - Products: 3, Customer: 12345
+```powershell
+docker exec mysql-db mysql -uadmin -padmin project_db -e "SELECT COUNT(*) AS books FROM books; SELECT COUNT(*) AS customers FROM customers; SELECT COUNT(*) AS payment_method FROM payment_method; SELECT COUNT(*) AS orders FROM orders; SELECT COUNT(*) AS order_details FROM order_details;"
 ```
 
-### Step 4: Verify Processing
+### Run tests
 
-```bash
-# Check order_final topic created
-docker exec kafka-broker kafka-topics --bootstrap-server localhost:9092 --list | findstr order_final
-
-# Check message count
-docker exec kafka-broker kafka-run-class kafka.tools.GetOffsetShell \
-  --broker-list localhost:9092 \
-  --topic order_final \
-  --time -1
-
-# Consume messages
-docker exec kafka-broker kafka-console-consumer \
-  --bootstrap-server localhost:9092 \
-  --topic order_final \
-  --from-beginning \
-  --max-messages 10
-
-# Count total messages (PowerShell)
-docker exec kafka-broker kafka-console-consumer `
-  --bootstrap-server localhost:9092 `
-  --topic order_final `
-  --from-beginning `
-  --timeout-ms 5000 | Measure-Object -Line
-
-# Expected: ~25,000 completed orders
-```
-
-### Step 5: Test Real-Time CDC
-
-Insert a new order and verify it's processed in real-time:
-
-```bash
-# 1. Insert new order
-docker exec mysql-db mysql -uadmin -padmin project_db -e "
-INSERT INTO orders (id, customer_id, store_id, payment_method_id, num_products, timestamp)
-VALUES (UUID(), 99999, 1, 1, 2, NOW());
-"
-
-# 2. Get the order_id
-docker exec mysql-db mysql -uadmin -padmin project_db -e "
-SELECT id, customer_id, num_products FROM orders 
-WHERE customer_id = 99999 ORDER BY timestamp DESC LIMIT 1;
-"
-
-# 3. Insert order_details (replace YOUR_ORDER_ID)
-docker exec mysql-db mysql -uadmin -padmin project_db -e "
-INSERT INTO order_details (order_id, product_id, quantity)
-VALUES ('YOUR_ORDER_ID', 1001, 1), ('YOUR_ORDER_ID', 1002, 1);
-"
-
-# 4. Verify in order_final topic (should appear within 1-2 seconds)
-docker exec kafka-broker kafka-console-consumer \
-  --bootstrap-server localhost:9092 \
-  --topic order_final \
-  --from-beginning \
-  --max-messages 1000 | findstr YOUR_ORDER_ID
+```powershell
+python -m pytest tests
 ```
 
 ---
 
-## 📈 Monitoring & Verification
+## Reset Du Lieu
 
-### Batch ETL Monitoring
+### Reset MySQL transactional tables
 
-#### Check Spark Logs
+Lenh nay xoa `orders`, `order_details`, `books`.
 
-```bash
-# Bronze layer logs
-docker exec spark-master tail -n 50 /opt/logs/bronze_layer.log
-
-# Silver layer logs
-docker exec spark-master tail -n 50 /opt/logs/silver_layer.log
-
-# Gold layer logs
-docker exec spark-master tail -n 50 /opt/logs/gold_layer.log
+```powershell
+docker exec mysql-db mysql -uadmin -padmin project_db -e "SET FOREIGN_KEY_CHECKS=0; TRUNCATE TABLE order_details; TRUNCATE TABLE orders; TRUNCATE TABLE books; SET FOREIGN_KEY_CHECKS=1;"
 ```
 
-#### Access Web UIs
+Xoa checkpoint crawler:
 
-| Service | URL | Credentials |
-|---------|-----|-------------|
-| **Spark Master** | http://localhost:8080 | - |
-| **Spark Worker 1** | http://localhost:8081 | - |
-| **Spark Worker 2** | http://localhost:8082 | - |
-| **MinIO Console** | http://localhost:9000 | admin / admin123 |
-
-#### Verify MinIO Data
-
-```bash
-# List buckets
-docker exec minio-storage ls -lh /data/
-
-# Check Bronze data
-docker exec minio-storage ls -lh /data/bronze/orders/
-
-# Check Silver data
-docker exec minio-storage ls -lh /data/silver/orders/
-
-# Check Gold dimensions
-docker exec minio-storage ls -lh /data/gold/dimensions/
-
-# Check Gold facts
-docker exec minio-storage ls -lh /data/gold/facts/
+```powershell
+Remove-Item -LiteralPath "checkpoints\openlibrary_checkpoint.txt" -Force -ErrorAction SilentlyContinue
 ```
 
-### Real-Time CDC Monitoring
+### Reset Redis realtime state
 
-#### Check Debezium Connector
-
-```bash
-# Connector status
-curl http://localhost:8083/connectors/mysql-connector/status
-
-# Expected output:
-# {
-#   "name": "mysql-connector",
-#   "connector": {
-#     "state": "RUNNING",
-#     "worker_id": "kafka-connect:8083"
-#   },
-#   "tasks": [
-#     {
-#       "id": 0,
-#       "state": "RUNNING",
-#       "worker_id": "kafka-connect:8083"
-#     }
-#   ],
-#   "type": "source"
-# }
-
-# Connector configuration
-curl http://localhost:8083/connectors/mysql-connector
-
-# Delete connector (if needed)
-curl -X DELETE http://localhost:8083/connectors/mysql-connector
+```powershell
+docker exec redis-cache redis-cli -n 1 FLUSHDB
 ```
 
-#### Check Consumer Lag
+### Reset Kafka realtime topics
 
-```bash
-# order.py consumer group
-docker exec kafka-broker kafka-consumer-groups \
-  --bootstrap-server localhost:9092 \
-  --describe \
-  --group order-consumer-group
+Can can than. Lenh nay xoa topics.
 
-# order_details.py consumer group
-docker exec kafka-broker kafka-consumer-groups \
-  --bootstrap-server localhost:9092 \
-  --describe \
-  --group order-details-consumer-group
-
-# Expected: LAG = 0 when all messages are consumed
+```powershell
+docker exec kafka-broker kafka-topics --bootstrap-server localhost:9092 --delete --topic mysql.project_db.orders
+docker exec kafka-broker kafka-topics --bootstrap-server localhost:9092 --delete --topic mysql.project_db.order_details
+docker exec kafka-broker kafka-topics --bootstrap-server localhost:9092 --delete --topic order_final
 ```
 
-#### Check Redis Cache
+Recreate connector:
 
-```bash
-# Count cached orders in Redis db=1
-docker exec redis-cache redis-cli -n 1 KEYS "order:*" | wc -l
-
-# View specific cached order
-docker exec redis-cache redis-cli -n 1 GET "order:YOUR_ORDER_ID"
-
-# Check atomic locks in Redis db=2
-docker exec redis-cache redis-cli -n 2 KEYS "order_trigger_lock:*"
-
-# Expected: Empty or locks with short TTL (~10 seconds)
-```
-
-#### Check Kafka Topics
-
-```bash
-# List all topics
-docker exec kafka-broker kafka-topics --bootstrap-server localhost:9092 --list
-
-# Describe topic details
-docker exec kafka-broker kafka-topics \
-  --bootstrap-server localhost:9092 \
-  --describe \
-  --topic order_final
-
-# Check topic message count
-docker exec kafka-broker kafka-run-class kafka.tools.GetOffsetShell \
-  --broker-list localhost:9092 \
-  --topic order_final \
-  --time -1
-```
-
-#### Application Logs
-
-```bash
-# Real-time processing logs
-tail -f logs/real-time.log
-
-# Look for:
-# - [ORDER_CACHED] - order.py cached order
-# - [ORDER_TRIGGERED] - order_details.py triggered completion
-# - [DUPLICATE_PREVENTED] - atomic lock prevented duplicate
+```powershell
+curl.exe -X DELETE http://localhost:8083/connectors/mysql-source-connector
+curl.exe -X POST http://localhost:8083/connectors -H "Content-Type: application/json" --data-binary "@scripts/real-time/mysql-src-connector.json"
 ```
 
 ---
 
-## 🔄 Data Flow
+## Loi Thuong Gap
 
-### Batch ETL Data Flow
+### 1. Chay batch bang Python local bi loi Java/Hadoop
 
-```
-1. MySQL → Bronze Layer
-   ├─ JDBC connection to MySQL
-   ├─ Read orders, order_details, customers, payment_method
-   ├─ Add partitioning columns (year, month, day)
-   └─ Write to MinIO: s3a://bronze/{table}/year={y}/month={m}/day={d}/
+Sai:
 
-2. Bronze → Silver Layer
-   ├─ Read from s3a://bronze/
-   ├─ Deduplicate using window functions
-   ├─ Data quality checks (null handling, type validation)
-   └─ Write to MinIO: s3a://silver/{table}/
-
-3. Silver → Gold Layer
-   ├─ Read from s3a://silver/
-   ├─ Create dimension tables (SCD Type 1)
-   │   ├─ dim_customer (customer_id as SK)
-   │   ├─ dim_payment_method (payment_method_id as SK)
-   │   ├─ dim_product (product_id as SK)
-   │   └─ dim_date (date_id as SK in YYYYMMDD format)
-   ├─ Create fact tables with foreign keys
-   │   ├─ fact_orders (order_id, customer_id, payment_method_id, order_date_id)
-   │   └─ fact_order_products (order_id, product_id, quantity)
-   └─ Write to MinIO: s3a://gold/{dimensions,facts}/
+```powershell
+python scripts/batch/bronze_layer.py
 ```
 
-### Real-Time CDC Data Flow
+Loi thuong gap:
 
-```
-1. MySQL Binlog Changes
-   ├─ INSERT/UPDATE/DELETE operations
-   └─ Captured by Debezium connector
-
-2. Debezium → Kafka
-   ├─ mysql.project_db.orders → Order insert/update events
-   └─ mysql.project_db.order_details → Order detail insert events
-
-3. Kafka → order.py (2 workers)
-   ├─ Consume from mysql.project_db.orders
-   ├─ Parse CDC event (after.id, after.customer_id, after.num_products)
-   └─ Cache to Redis db=1:
-       Key: order:{order_id}
-       Value: {customer_id, payment_method_id, num_products}
-       TTL: 120 seconds
-
-4. Kafka → order_details.py (3 workers)
-   ├─ Consume from mysql.project_db.order_details
-   ├─ Parse CDC event (after.order_id, after.product_id)
-   ├─ Lookup cached order from Redis db=1
-   ├─ Check order completion:
-   │   - Count received products
-   │   - Compare with expected num_products
-   ├─ If complete:
-   │   ├─ Try atomic lock: SET NX order_trigger_lock:{order_id} with 10s TTL
-   │   ├─ If lock acquired:
-   │   │   ├─ Produce to order_final topic
-   │   │   └─ Log [ORDER_TRIGGERED]
-   │   └─ If lock exists:
-   │       └─ Log [DUPLICATE_PREVENTED] (another worker already triggered)
-   └─ If incomplete:
-       └─ Log [PRODUCTS_INCOMPLETE]
-
-5. order_final Topic
-   ├─ Contains only completed orders
-   ├─ Guaranteed zero duplicates
-   └─ Ready for downstream processing (analytics, notifications, etc.)
+```txt
+UnsupportedOperationException: getSubject
+winutils.exe not found
+HADOOP_HOME unset
 ```
 
----
+Dung:
 
-## 🔧 Troubleshooting
-
-### Common Issues
-
-#### 1. Docker Containers Not Starting
-
-**Symptoms**: Services fail health checks or exit immediately
-
-**Solutions**:
-```bash
-# Check container logs
-docker logs mysql-db
-docker logs kafka-broker
-docker logs spark-master
-
-# Verify ports are not in use
-netstat -an | findstr "3306 9092 8080 9000"
-
-# Restart specific service
-docker-compose restart mysql-db
-
-# Restart all services
-docker-compose down
-docker-compose up -d
+```powershell
+docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/bronze_layer.py
 ```
 
-#### 2. Spark Job Fails - Out of Memory
+### 2. PowerShell multiline dung sai ky tu
 
-**Symptoms**: `java.lang.OutOfMemoryError`
+PowerShell khong dung `\` de xuong dong.
 
-**Solutions**:
-```python
-# Increase executor memory in Python scripts
-spark = SparkSession.builder \
-    .config("spark.executor.memory", "4g") \  # Increase from 2g to 4g
-    .config("spark.driver.memory", "4g") \    # Increase driver memory
-    .getOrCreate()
-```
+Sai:
 
-Or in spark-submit:
-```bash
+```powershell
 docker exec spark-master /opt/spark/bin/spark-submit \
-  --executor-memory 4g \
-  --driver-memory 4g \
   --master spark://spark-master:7077 \
-  /opt/spark-apps/bronze_layer.py
+  /opt/scripts/batch/bronze_layer.py
 ```
 
-#### 3. Debezium Connector Failed
+Dung:
 
-**Symptoms**: Connector status shows `FAILED`
-
-**Check logs**:
-```bash
-docker logs kafka-connect
+```powershell
+docker exec spark-master /opt/spark/bin/spark-submit `
+  --master spark://spark-master:7077 `
+  --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 `
+  /opt/scripts/batch/bronze_layer.py
 ```
 
-**Common causes and solutions**:
+Hoac 1 dong.
 
-a) **Missing MySQL privileges**:
-```bash
-docker exec mysql-db mysql -uroot -prootpassword -e "
-GRANT RELOAD, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'admin'@'%';
-FLUSH PRIVILEGES;"
+### 3. Ivy cache loi khi dung `--packages`
+
+Loi:
+
+```txt
+/home/spark/.ivy2/cache/... No such file or directory
 ```
 
-b) **Connector already exists**:
-```bash
-# Delete and recreate
-curl -X DELETE http://localhost:8083/connectors/mysql-connector
-# Then create again with POST
+Fix:
+
+```powershell
+docker exec -u root spark-master sh -c "mkdir -p /home/spark/.ivy2/cache /home/spark/.ivy2/jars && chown -R spark:spark /home/spark/.ivy2"
 ```
 
-c) **Kafka Connect not ready**:
-```bash
-# Wait for Kafka Connect to start
-curl http://localhost:8083/
-# Should return: {"version":"7.5.0","commit":"..."}
+### 4. S3A class not found
+
+Loi:
+
+```txt
+Class org.apache.hadoop.fs.s3a.S3AFileSystem not found
 ```
 
-#### 4. No Messages in order_final Topic
+Nguyen nhan: thieu `hadoop-aws` jar.
 
-**Symptoms**: `order_final` topic is empty or has fewer messages than expected
+Fix: chay Spark voi `--packages`:
 
-**Check order.py is running**:
-```bash
-# order.py must run before order_details.py
-# Verify logs show [ORDER_CACHED] messages
+```powershell
+--packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33
 ```
 
-**Check Redis cache**:
-```bash
-# Verify orders are cached
-docker exec redis-cache redis-cli -n 1 KEYS "order:*" | wc -l
-# Should show cached orders (may be 0 if all TTL expired)
+### 5. Debezium connector RUNNING nhung offsets bang 0
+
+Check logs:
+
+```powershell
+docker logs kafka-connect --tail 200
 ```
 
-**Check consumer lag**:
-```bash
-docker exec kafka-broker kafka-consumer-groups \
-  --bootstrap-server localhost:9092 \
-  --describe \
-  --group order-details-consumer-group
+Neu thay:
+
+```txt
+Access denied; you need RELOAD or FLUSH_TABLES privilege
 ```
 
-**Check atomic locks**:
-```bash
-# If all orders already triggered, locks should be expired
-docker exec redis-cache redis-cli -n 2 KEYS "order_trigger_lock:*"
+Fix:
+
+```powershell
+docker exec mysql-db mysql -uroot -padmin -e "GRANT RELOAD, FLUSH_TABLES, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'admin'@'%'; FLUSH PRIVILEGES;"
+curl.exe -X POST http://localhost:8083/connectors/mysql-source-connector/restart
 ```
 
-#### 5. Duplicate Orders in order_final
+### 6. `order_final` it hon `orders`
 
-**Symptoms**: Same order_id appears multiple times in `order_final` topic
+Realtime CDC phu hop order moi. Neu consumer start sau snapshot, Redis state co the khong reconstruct hoan hao historical orders.
 
-**This should NOT happen** due to atomic locks. If it does:
+Muon test sach:
 
-**Verify atomic lock implementation**:
-```python
-# In order_details.py, check this code:
-lock_key = f"order_trigger_lock:{order_id}"
-if not redis_locks.set(lock_key, "1", nx=True, ex=10):
-    logger.warning(f"[DUPLICATE_PREVENTED] {order_id} - Lock exists")
-    return
+```txt
+Start Debezium + order.py + order_details.py truoc
+Generate/insert orders sau
 ```
 
-**Check Redis is accessible**:
-```bash
-docker exec redis-cache redis-cli ping
-# Should return: PONG
+### 7. Mo terminal CMD nhung dung lenh PowerShell
+
+PowerShell:
+
+```powershell
+$env:KAFKA_BOOTSTRAP='localhost:9093,localhost:9095'
 ```
 
-#### 6. MinIO Access Denied
+CMD:
 
-**Symptoms**: `AccessDeniedException` or `403 Forbidden` when accessing MinIO
-
-**Verify credentials**:
-```python
-# In Spark scripts, check:
-.config("spark.hadoop.fs.s3a.access.key", "admin")
-.config("spark.hadoop.fs.s3a.secret.key", "admin123")
+```cmd
+set KAFKA_BOOTSTRAP=localhost:9093,localhost:9095
 ```
 
-**Create buckets manually**:
-```bash
-# Access MinIO console: http://localhost:9000
-# Login: admin / admin123
-# Create buckets: bronze, silver, gold
+### 8. OpenLibrary ra timeout
+
+Test:
+
+```powershell
+docker exec airflow-webserver python -c "import urllib.request; print(urllib.request.urlopen('https://openlibrary.org/search.json?q=fiction&limit=1&offset=0', timeout=20).status)"
 ```
 
-#### 7. Kafka Consumer Not Receiving Messages
+Neu timeout, Docker/container khong ra duoc `openlibrary.org:443`. Can sua proxy/VPN/DNS Docker.
 
-**Symptoms**: Consumer starts but no messages are processed
+Neu bat `OPENLIBRARY_FORCE_OFFLINE=true`, data se co dang:
 
-**Check topic exists**:
-```bash
-docker exec kafka-broker kafka-topics --bootstrap-server localhost:9092 --list
+```txt
+Offline Book 1
+Offline Author 1
 ```
 
-**Check message count**:
-```bash
-docker exec kafka-broker kafka-run-class kafka.tools.GetOffsetShell \
-  --broker-list localhost:9092 \
-  --topic mysql.project_db.orders \
-  --time -1
-```
+Neu muon data that, phai de:
 
-**Check consumer group**:
-```bash
-docker exec kafka-broker kafka-consumer-groups \
-  --bootstrap-server localhost:9092 \
-  --describe \
-  --group order-consumer-group
-```
-
-**Reset consumer offset** (if needed):
-```bash
-# WARNING: This will reprocess all messages
-docker exec kafka-broker kafka-consumer-groups \
-  --bootstrap-server localhost:9092 \
-  --group order-consumer-group \
-  --reset-offsets \
-  --to-earliest \
-  --topic mysql.project_db.orders \
-  --execute
+```env
+OPENLIBRARY_FORCE_OFFLINE=false
+OPENLIBRARY_OFFLINE_FALLBACK=false
 ```
 
 ---
 
+## Trang Thai Da Kiem Chung
 
+Da verify trong qua trinh debug:
 
+```txt
+Silver Layer completed successfully
+Gold Layer completed successfully
+Kafka Connect connector RUNNING
+Debezium privileges fixed
+Kafka topics created
+order_final has messages
+pytest tests pass
+```
+
+Vi du offsets sau khi chay realtime:
+
+```txt
+mysql.project_db.orders:0:1001
+mysql.project_db.order_details:0:1827
+order_final:0:874
+```
+
+---
+
+## Ghi Chu Quan Trong
+
+- Batch va realtime la 2 pipeline rieng.
+- Batch khong bat CDC.
+- Realtime khong tao Gold warehouse.
+- DBeaver chi xem MySQL source tables.
+- MinIO chua Bronze/Silver/Gold Parquet.
+- Muon CDC bat dung order moi: start Debezium + consumers truoc khi generate orders.
+- Muon data sach that: Docker/host phai connect duoc OpenLibrary.

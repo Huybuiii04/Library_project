@@ -47,7 +47,7 @@ Script đã được tích hợp vào Airflow DAG tại `airflow/dags/openlibrar
 docker exec -it airflow-webserver bash
 
 # Install packages
-pip install aiohttp mysql-connector-python
+pip install -r ../../requirements.txt
 
 # Hoặc từ requirements.txt (nằm ở root project)
 pip install -r /opt/requirements.txt
@@ -82,7 +82,7 @@ CREATE TABLE books (
 
 ## Checkpoint System
 
-- Checkpoint file: `/tmp/openlibrary_checkpoint.txt`
+- Checkpoint file: `checkpoints/openlibrary_checkpoint.txt`
 - Tự động lưu offset sau mỗi batch
 - Resume từ offset cuối cùng khi restart
 

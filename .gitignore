@@ -3,8 +3,12 @@
 logs/*
 !logs/.gitkeep
 airflow/logs/*
+!airflow/logs/.gitkeep
+checkpoints/*
+!checkpoints/.gitkeep
 .idea/
 .vscode/
+.serena/
 __pycache__/
 *.pyc
 *.pyo

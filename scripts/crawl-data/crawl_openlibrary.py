@@ -24,10 +24,11 @@ logging.basicConfig(
 # Open Library API configuration
 BASE_URL = "https://openlibrary.org/search.json?q=fiction&limit={}&offset={}"
 LIMIT = 100  
-TOTAL_RECORDS = 100000 
+TOTAL_RECORDS = int(os.getenv("OPENLIBRARY_TOTAL_RECORDS", "100000"))
 CONCURRENCY = 4  # Tăng nhẹ concurrency
 MAX_BATCH_SIZE = 500
 REQUEST_DELAY = 1.5  # Giảm nhẹ delay xuống 1.5 giây  
+API_RETRIES = max(1, int(os.getenv("OPENLIBRARY_API_RETRIES", "8")))
 
 SEMAPHORE = asyncio.Semaphore(CONCURRENCY)
 last_request_time = 0
@@ -57,8 +58,8 @@ async def fetch_books(session, offset):
     
     url = BASE_URL.format(LIMIT, offset)
     timeout = aiohttp.ClientTimeout(total=180)
-    
-    for attempt in range(8):
+
+    for attempt in range(API_RETRIES):
         try:
             async with session.get(url, timeout=timeout) as res:
                 if res.status == 200:
@@ -66,28 +67,27 @@ async def fetch_books(session, offset):
                     logging.info(f"Offset {offset} fetched successfully")
                     return data.get("docs", [])
                 elif res.status == 429:  # Rate limit
-                    logging.warning(f"Offset {offset} rate limited (429), attempt {attempt+1}/8")
-                    if attempt < 7:
+                    logging.warning(f"Offset {offset} rate limited (429), attempt {attempt+1}/{API_RETRIES}")
+                    if attempt < API_RETRIES - 1:
                         wait_time = 10 * (2 ** attempt)
                         logging.info(f"Rate limited - waiting {wait_time}s")
                         await asyncio.sleep(wait_time)
                 else:
-                    logging.warning(f"Offset {offset} HTTP {res.status}, attempt {attempt+1}/8")
-                    if attempt < 7:
+                    logging.warning(f"Offset {offset} HTTP {res.status}, attempt {attempt+1}/{API_RETRIES}")
+                    if attempt < API_RETRIES - 1:
                         await asyncio.sleep(5 * (2 ** attempt))
         except (asyncio.TimeoutError, aiohttp.ClientError) as e:
-            logging.warning(f"Offset {offset} {type(e).__name__}, attempt {attempt+1}/8")
-            if attempt < 7:
+            logging.warning(f"Offset {offset} {type(e).__name__}: {e}, attempt {attempt+1}/{API_RETRIES}")
+            if attempt < API_RETRIES - 1:
                 wait_time = 15 * (2 ** attempt)
                 logging.info(f"Waiting {wait_time}s before retry")
                 await asyncio.sleep(wait_time)
         except Exception as e:
-            logging.warning(f"Offset {offset} {type(e).__name__}: {str(e)}, attempt {attempt+1}/8")
-            if attempt < 7:
+            logging.warning(f"Offset {offset} {type(e).__name__}: {str(e)}, attempt {attempt+1}/{API_RETRIES}")
+            if attempt < API_RETRIES - 1:
                 await asyncio.sleep(5 * (2 ** attempt))
     
-    logging.error(f"Failed to fetch offset {offset} after 8 attempts")
-    return []
+    raise RuntimeError(f"Failed to fetch offset {offset} after {API_RETRIES} attempts")
 
 async def process_offset(session, offset, books_buffer):
     """Process books at given offset and add to buffer."""
@@ -133,7 +133,7 @@ async def crawl_async():
     books_buffer = []
     current_offset = start_offset
     
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(trust_env=True) as session:
         tasks = []
         
         for offset in range(start_offset, TOTAL_RECORDS, LIMIT):

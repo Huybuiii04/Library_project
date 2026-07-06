@@ -6,6 +6,7 @@
 # ==============================================
 
 import random
+import os
 import sys
 import time
 from pathlib import Path
@@ -77,17 +78,18 @@ def prepare_order_items(books):
 
 
 def main():
-    MAX_ORDERS = 25000
+    MAX_ORDERS = int(os.getenv("MAX_ORDERS", 1000))
+    ORDER_SLEEP_SECONDS = float(os.getenv("ORDER_SLEEP_SECONDS", 0))
     
     with get_conn_cursor() as (conn, cursor):
         books = get_books(cursor)
         
         if not books:
-            print("❌ No books found in database. Please run the Open Library crawler first.")
+            print("No books found in database. Please run the Open Library crawler first.")
             return
 
-        print(f"✅ Found {len(books)} books in database")
-        print(f"🚀 Starting order generation... (Max: {MAX_ORDERS:,} orders)\n")
+        print(f"Found {len(books)} books in database")
+        print(f"Starting order generation... (Max: {MAX_ORDERS:,} orders)\n")
 
         order_count = 0
         while order_count < MAX_ORDERS:
@@ -112,22 +114,23 @@ def main():
                 # Progress indicator
                 if order_count % 100 == 0:
                     progress = (order_count / MAX_ORDERS) * 100
-                    print(f"[{order_count:,}/{MAX_ORDERS:,}] ({progress:.1f}%) ✓ Created order {order_id[:8]}... with {num_products} item(s)")
+                    print(f"[{order_count:,}/{MAX_ORDERS:,}] ({progress:.1f}%) Created order {order_id[:8]}... with {num_products} item(s)")
                 elif order_count % 10 == 0:
-                    print(f"[{order_count:,}] ✓ Created order {order_id[:8]}... with {num_products} item(s)")
+                    print(f"[{order_count:,}] Created order {order_id[:8]}... with {num_products} item(s)")
             except Exception as insert_err:
                 conn.rollback()
-                print(f"❌ Failed to insert order {order_id}: {insert_err}")
+                print(f"Failed to insert order {order_id}: {insert_err}")
 
-            time.sleep(0.1)  # Generate 10 orders per second
+            if ORDER_SLEEP_SECONDS > 0:
+                time.sleep(ORDER_SLEEP_SECONDS)
         
-        print(f"\n✅ Completed! Generated {order_count:,} orders successfully.")
+        print(f"\nCompleted! Generated {order_count:,} orders successfully.")
 
 
 if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        print("\n\n✋ Stopped order generation")
+        print("\n\nStopped order generation")
     except Exception as e:
-        print(f"\n❌ Error: {e}")
+        print(f"\nError: {e}")

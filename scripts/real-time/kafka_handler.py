@@ -8,6 +8,7 @@ class KafkaHandler:
     def create_producer(self):
         return KafkaProducer(
             bootstrap_servers=self.bootstrap_server,
+            key_serializer=lambda v: str(v).encode('utf-8') if v is not None else None,
             value_serializer=lambda v : json.dumps(v).encode('utf-8')
         )
     def create_consumer(self , topic : str , group_id : str = None):
@@ -17,5 +18,5 @@ class KafkaHandler:
             auto_offset_reset='earliest',
             enable_auto_commit=True,
             group_id=group_id,
-            value_deserializer=lambda x: json.loads(x.decode('utf-8'))
+            value_deserializer=lambda x: json.loads(x.decode('utf-8')) if x else None
         )

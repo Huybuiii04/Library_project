@@ -62,9 +62,8 @@ def gold_dim_customer(spark: SparkSession):
     
     silver_customers = spark.read.parquet("s3a://silver/customers")
     
-    # Use actual columns: id, name, phone_number, tier
     dim_customer = silver_customers.select(
-        col("id").alias("customer_id"),
+        col("customer_id"),
         col("name").alias("customer_name"),
         col("phone_number").alias("phone"),
         col("tier").alias("customer_segment"),
@@ -91,9 +90,8 @@ def gold_dim_payment_method(spark: SparkSession):
     
     silver_payment = spark.read.parquet("s3a://silver/payment_method")
     
-    # Use actual columns: id, method_name, bank
     dim_payment = silver_payment.select(
-        col("id").alias("payment_method_id"),
+        col("payment_method_id"),
         col("method_name"),
         col("bank"),
         when(col("method_name").like("%Credit%"), "Credit Card")
@@ -216,8 +214,9 @@ def gold_fact_orders(spark: SparkSession):
     
     # Aggregate order details (count products per order)
     order_aggregates = silver_order_details.groupBy("order_id").agg(
-        spark_count("product_id").alias("product_count"),
+        countDistinct("product_id").alias("product_count"),
         spark_sum("quantity").alias("total_quantity"),
+        spark_sum("subtotal").alias("total_amount"),
         collect_list("product_id").alias("product_ids")
     )
     
@@ -233,11 +232,12 @@ def gold_fact_orders(spark: SparkSession):
                                              date_format(col("timestamp"), "yyyyMMdd").cast(IntegerType()))
     else:
         fact_orders = fact_orders.withColumn("order_date_id", 
-                                             date_format(current_timestamp(), "yyyyMMdd").cast(IntegerType()))
+                                              date_format(current_timestamp(), "yyyyMMdd").cast(IntegerType()))
+
+    created_timestamp = col("order_created_at") if "order_created_at" in fact_orders.columns else \
+        col("timestamp") if "timestamp" in fact_orders.columns else current_timestamp()
     
-    fact_orders = fact_orders \
-        .withColumn("order_status", lit("completed")) \
-        .withColumn("total_amount", lit(0.0))
+    fact_orders = fact_orders.withColumn("order_status", lit("completed"))
     
     # Select final fact table columns
     fact_orders_final = fact_orders.select(
@@ -248,9 +248,9 @@ def gold_fact_orders(spark: SparkSession):
         coalesce(col("product_count"), lit(0)).alias("product_count"),
         coalesce(col("num_products"), lit(0)).alias("expected_products"),
         coalesce(col("total_quantity"), lit(0)).alias("quantity_ordered"),
-        col("total_amount"),
+        coalesce(col("total_amount"), lit(0.0)).alias("total_amount"),
         col("order_status"),
-        col("timestamp").alias("created_timestamp"),
+        created_timestamp.alias("created_timestamp"),
         current_timestamp().alias("fact_created_at")
     )
     
@@ -277,8 +277,8 @@ def gold_fact_order_products(spark: SparkSession):
         col("order_id"),
         col("product_id"),
         coalesce(col("quantity"), lit(1)).alias("quantity"),
-        lit(0.0).alias("unit_price"),
-        lit(0.0).alias("line_total"),
+        when(col("quantity") > 0, col("subtotal") / col("quantity")).otherwise(lit(0.0)).alias("unit_price"),
+        coalesce(col("subtotal"), lit(0.0)).alias("line_total"),
         current_timestamp().alias("fact_created_at")
     )
     
@@ -321,10 +321,10 @@ def main():
         gold_fact_order_products(spark)
         
         logger.info("\n" + "="*70)
-        logger.info("✅ GOLD LAYER COMPLETED SUCCESSFULLY")
+        logger.info("GOLD LAYER COMPLETED SUCCESSFULLY")
         logger.info("="*70)
         
-        logger.info("\n📊 STAR SCHEMA SUMMARY:")
+        logger.info("\nSTAR SCHEMA SUMMARY:")
         logger.info("Dimensions:")
         logger.info("  - dim_customer")
         logger.info("  - dim_payment_method")
@@ -335,7 +335,7 @@ def main():
         logger.info("  - fact_order_products")
         
     except Exception as e:
-        logger.error(f"❌ Gold layer failed: {str(e)}", exc_info=True)
+        logger.error(f"Gold layer failed: {str(e)}", exc_info=True)
         raise
     finally:
         if 'spark' in locals():

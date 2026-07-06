@@ -404,13 +404,21 @@ def main():
         bronze_ingest_order_details(spark)
         bronze_ingest_customers(spark)
         bronze_ingest_payment_method(spark)
+        try:
+            read_mysql_table(spark, "books") \
+                .withColumn("bronze_ingestion_time", current_timestamp()) \
+                .withColumn("bronze_source", lit("mysql.project_db.books")) \
+                .write.mode("overwrite").parquet("s3a://bronze/books")
+            logger.info("[BRONZE] Books ingested -> s3a://bronze/books")
+        except Exception as e:
+            logger.warning(f"[BRONZE] Books table skipped: {e}")
         
         logger.info("\n" + "="*70)
-        logger.info("✅ BRONZE LAYER COMPLETED SUCCESSFULLY")
+        logger.info("BRONZE LAYER COMPLETED SUCCESSFULLY")
         logger.info("="*70)
         
     except Exception as e:
-        logger.error(f"❌ Bronze layer failed: {str(e)}", exc_info=True)
+        logger.error(f"Bronze layer failed: {str(e)}", exc_info=True)
         raise
     finally:
         if 'spark' in locals():

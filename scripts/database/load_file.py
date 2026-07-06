@@ -69,6 +69,7 @@ def load_data_to_table(cursor, table_name, csv_path, columns=None):
         columns_str = "(" + ", ".join(columns) + ")"
         load_query = f"""
         LOAD DATA LOCAL INFILE '{csv_path_str}'
+        REPLACE
         INTO TABLE `{table_name}`
         FIELDS TERMINATED BY ','
         ENCLOSED BY '"'
@@ -80,6 +81,7 @@ def load_data_to_table(cursor, table_name, csv_path, columns=None):
         # Assume CSV columns match table columns exactly (risky if order differs)
         load_query = f"""
         LOAD DATA LOCAL INFILE '{csv_path_str}'
+        REPLACE
         INTO TABLE `{table_name}`
         FIELDS TERMINATED BY ','
         ENCLOSED BY '"'
@@ -111,7 +113,7 @@ def main():
         columns=['id', 'name', 'phone_number', 'tier', 'updated_at']
     )
     conn.commit()
-    print(f"✓ Loaded customers data")
+    print("Loaded customers data")
     
     # Load payment_method.csv: id,method_name,bank -> payment_method table
     # Column names match exactly, but specify them explicitly for clarity
@@ -123,9 +125,9 @@ def main():
         columns=['id', 'method_name', 'bank']
     )
     conn.commit()
-    print(f"✓ Loaded payment methods data")
+    print("Loaded payment methods data")
 
-    print("\n✅ All data loaded successfully!")
+    print("\nAll data loaded successfully!")
     cursor.close()
     conn.close()
 

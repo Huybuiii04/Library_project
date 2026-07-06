@@ -48,6 +48,7 @@ def create_books_table():
             cover_id VARCHAR(50),
             unit_price DECIMAL(10, 2),
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
             INDEX idx_work_key (work_key),
             INDEX idx_author_name (author_name(255)),
             INDEX idx_first_publish_year (first_publish_year),
@@ -87,7 +88,11 @@ def bulk_insert_books(books_data):
         ON DUPLICATE KEY UPDATE
             title = VALUES(title),
             author_name = VALUES(author_name),
+            author_key = VALUES(author_key),
             first_publish_year = VALUES(first_publish_year),
+            isbn = VALUES(isbn),
+            language = VALUES(language),
+            cover_id = VALUES(cover_id),
             unit_price = VALUES(unit_price)
         """
         

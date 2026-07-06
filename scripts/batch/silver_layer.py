@@ -94,7 +94,17 @@ def silver_clean_order_details(spark: SparkSession):
         .filter(col("row_num") == 1) \
         .drop("row_num") \
         .withColumn("silver_processed_time", current_timestamp()) \
-        .withColumn("quantity", lit(1))  # Default quantity if not exists
+        .withColumnRenamed("id", "order_detail_id")
+
+    if "quantity" in silver_order_details.columns:
+        silver_order_details = silver_order_details.withColumn("quantity", coalesce(col("quantity"), lit(1)))
+    else:
+        silver_order_details = silver_order_details.withColumn("quantity", lit(1))
+
+    if "subtotal" in silver_order_details.columns:
+        silver_order_details = silver_order_details.withColumn("subtotal", coalesce(col("subtotal"), lit(0.0)))
+    else:
+        silver_order_details = silver_order_details.withColumn("subtotal", lit(0.0))
     
     output_path = "s3a://silver/order_details"
     
@@ -121,7 +131,8 @@ def silver_clean_customers(spark: SparkSession):
         .withColumn("row_num", row_number().over(window_spec)) \
         .filter(col("row_num") == 1) \
         .drop("row_num") \
-        .withColumn("silver_processed_time", current_timestamp())
+        .withColumn("silver_processed_time", current_timestamp()) \
+        .withColumnRenamed("id", "customer_id")
     
     output_path = "s3a://silver/customers"
     
@@ -143,7 +154,8 @@ def silver_clean_payment_method(spark: SparkSession):
     
     silver_payment = bronze_payment \
         .withColumn("silver_processed_time", current_timestamp()) \
-        .dropDuplicates(["id"])
+        .dropDuplicates(["id"]) \
+        .withColumnRenamed("id", "payment_method_id")
     
     output_path = "s3a://silver/payment_method"
     
@@ -174,11 +186,11 @@ def main():
         silver_clean_payment_method(spark)
         
         logger.info("\n" + "="*70)
-        logger.info("✅ SILVER LAYER COMPLETED SUCCESSFULLY")
+        logger.info("SILVER LAYER COMPLETED SUCCESSFULLY")
         logger.info("="*70)
         
     except Exception as e:
-        logger.error(f"❌ Silver layer failed: {str(e)}", exc_info=True)
+        logger.error(f"Silver layer failed: {str(e)}", exc_info=True)
         raise
     finally:
         if 'spark' in locals():

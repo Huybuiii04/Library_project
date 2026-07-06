@@ -2,6 +2,7 @@
 
 import logging
 import multiprocessing
+import os
 from pathlib import Path
 
 import redis
@@ -20,65 +21,82 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # Redis Configuration
-redis_dynamic = redis.Redis(host="localhost", port=6379, db=1, decode_responses=True)
+redis_dynamic = redis.Redis(
+    host=os.getenv("REDIS_HOST", "localhost"),
+    port=int(os.getenv("REDIS_PORT", 6379)),
+    db=int(os.getenv("REDIS_DB", 1)),
+    decode_responses=True,
+)
 
 
 def check_and_trigger(order_id, producer):
-    """Check if order is complete and trigger processing with atomic lock."""
-    # Use Redis SET NX to implement atomic mutex - ensures only one trigger per order
-    lock_key = f"order_trigger_lock:{order_id}"
-    if not redis_dynamic.set(lock_key, "1", nx=True, ex=10):  # 10 seconds lock
-        logger.debug(f"[TRIGGER_LOCKED] {order_id} already being triggered by another worker")
+    """Check if order is complete and emit once using Redis SETNX dedup."""
+    if redis_dynamic.get(f"order_status:{order_id}") == "completed":
         return
+
+    order_info = redis_dynamic.hgetall(f"order_info:{order_id}")
+    if not order_info:
+        logger.debug(f"[ORDER_INFO_MISSING] {order_id} waiting for order_info in Redis")
+        return
+
+    num_products = int(order_info.get("num_products", 0))
+    current_products = redis_dynamic.smembers(f"ordered_products:{order_id}")
     
+    if len(current_products) != num_products:
+        logger.debug(f"[PRODUCTS_INCOMPLETE] {order_id} (current={len(current_products)}, expected={num_products})")
+        return
+
+    status_key = f"order_status:{order_id}"
+    if not redis_dynamic.set(status_key, "emitting", nx=True):
+        return
+
     try:
-        # Double-check: verify order hasn't been triggered already
-        if redis_dynamic.get(f"order_status:{order_id}") == "checking":
-            logger.debug(f"[ALREADY_TRIGGERED] {order_id} already marked as checking")
-            return
-        
-        order_info = redis_dynamic.hgetall(f"order_info:{order_id}")
-        if not order_info:
-            logger.debug(f"[ORDER_INFO_MISSING] {order_id} waiting for order_info in Redis")
-            return
-        
-        num_products = int(order_info.get("num_products", 0))
-        current_products = redis_dynamic.smembers(f"ordered_products:{order_id}")
-        
-        if len(current_products) == num_products:
-            logger.info(f"[ORDER_COMPLETE] {order_id} with {num_products} products")
-            producer.send("order_final", {
-                "order_id": order_id,
-                "customer_id": order_info["customer_id"],
-                "payment_method_id": order_info["payment_method_id"],
-                "product_ids": list(current_products),
-            })
-        
-            redis_dynamic.set(f"order_status:{order_id}", "checking")
-            redis_dynamic.expire(f"order_status:{order_id}", 300)  # 5 minutes TTL
-            
-            redis_dynamic.delete(f"order_info:{order_id}")
-            redis_dynamic.delete(f"ordered_products:{order_id}")
-        else:
-            logger.debug(f"[PRODUCTS_INCOMPLETE] {order_id} (current={len(current_products)}, expected={num_products})")
-    finally:
-        # Release lock
-        redis_dynamic.delete(lock_key)
+        logger.info(f"[ORDER_COMPLETE] {order_id} with {num_products} products")
+        producer.send("order_final", key=order_id, value={
+            "order_id": order_id,
+            "customer_id": order_info["customer_id"],
+            "payment_method_id": order_info["payment_method_id"],
+            "product_ids": list(current_products),
+        }).get(timeout=10)
+        redis_dynamic.set(status_key, "completed")
+        redis_dynamic.delete(f"order_info:{order_id}", f"ordered_products:{order_id}")
+    except Exception:
+        redis_dynamic.delete(status_key)
+        raise
 
 
 def process_message(message, producer):
     """Process order detail message from Kafka."""
     try:
+        if message.value is None:
+            return
+
         order_detail_payload = message.value.get("payload", {})
-        if "after" not in order_detail_payload:
+        op = order_detail_payload.get("op")
+
+        if op == "d":
+            before = order_detail_payload.get("before") or {}
+            order_id = before.get("order_id")
+            product_id = before.get("product_id")
+            if order_id and product_id:
+                redis_dynamic.srem(f"ordered_products:{order_id}", product_id)
+                redis_dynamic.delete(f"order_status:{order_id}")
+                logger.info(f"[PRODUCT_REMOVED] Order {order_id} - Product {product_id}")
+            return
+
+        if op not in ("c", "u", "r") or "after" not in order_detail_payload:
             logger.warning(f"Invalid message structure: {message.value}")
             return
-            
-        order_detail_data = order_detail_payload["after"]
-        order_id = order_detail_data["order_id"]
-        product_id = order_detail_data["product_id"]
 
-        if redis_dynamic.get(f"order_status:{order_id}") == "checking":
+        order_detail_data = order_detail_payload.get("after") or {}
+        order_id = order_detail_data.get("order_id")
+        product_id = order_detail_data.get("product_id")
+
+        if not order_id or product_id is None:
+            logger.warning(f"Invalid order detail payload: {order_detail_data}")
+            return
+
+        if redis_dynamic.get(f"order_status:{order_id}") == "completed":
             return
         
         # Add product_id to the Redis set for this order (to track all ordered products)
@@ -97,8 +115,7 @@ def ordered_products_worker(worker_id: int):
     """Worker process to consume order detail messages."""
     logger.info(f"Starting ordered_products_worker {worker_id}")
     
-    # Use external Kafka ports for localhost connection
-    bootstrap_servers = ["localhost:9093", "localhost:9095"]
+    bootstrap_servers = os.getenv("KAFKA_BOOTSTRAP", "localhost:9093,localhost:9095").split(",")
     kafka_client = KafkaHandler(bootstrap_servers)
     producer = kafka_client.create_producer()
     consumer = kafka_client.create_consumer(

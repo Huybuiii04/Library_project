@@ -1,2 +1,8 @@
 aiohttp==3.9.1
-mysql-connector-python==8.2.0
+faker==22.0.0
+kafka-python==2.0.2
+minio==7.2.0
+mysql-connector-python==8.0.33
+pyspark==3.5.0
+pytest==7.4.4
+redis==5.0.0

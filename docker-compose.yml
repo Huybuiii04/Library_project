@@ -18,7 +18,7 @@ services:
     networks:
       - project-network
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-prootpassword"]
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-padmin"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -111,9 +111,9 @@ services:
       CONFIG_STORAGE_TOPIC: connect-configs
       OFFSET_STORAGE_TOPIC: connect-offsets
       STATUS_STORAGE_TOPIC: connect-status
-      CONFIG_STORAGE_REPLICATION_FACTOR: 1
-      OFFSET_STORAGE_REPLICATION_FACTOR: 1
-      STATUS_STORAGE_REPLICATION_FACTOR: 1
+      CONFIG_STORAGE_REPLICATION_FACTOR: 2
+      OFFSET_STORAGE_REPLICATION_FACTOR: 2
+      STATUS_STORAGE_REPLICATION_FACTOR: 2
       KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
       VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
     restart: always
@@ -154,7 +154,7 @@ services:
       minio:
         condition: service_healthy
     entrypoint: /bin/sh
-    command: -c "mc alias set myminio http://minio:9000 admin admin123 && mc mb myminio/bronze myminio/silver myminio/gold myminio/lookup-data myminio/order-info --ignore-existing && sleep infinity"
+    command: -c "mc alias set myminio http://minio:9000 admin admin123 && mc mb myminio/bronze myminio/silver myminio/gold myminio/lookup-data myminio/order-info --ignore-existing && mc ls myminio/bronze"
     networks:
       - project-network
     restart: on-failure
@@ -224,7 +224,13 @@ services:
     environment:
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
-      AIRFLOW__CORE__FERNET_KEY: ''
+      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-9mQjGmQ3a4WQxlpnPJJ4jQq8RNVsSg1DqgO1q7E9Yp8=}
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET_KEY:-library-project-dev-secret-key}
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,mysql,postgres,redis,kafka,kafka-2,minio}
+      OPENLIBRARY_TOTAL_RECORDS: ${OPENLIBRARY_TOTAL_RECORDS:-10000}
+      OPENLIBRARY_API_RETRIES: ${OPENLIBRARY_API_RETRIES:-2}
       AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
       AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
       AIRFLOW__API__AUTH_BACKENDS: 'airflow.api.auth.backend.basic_auth'
@@ -239,6 +245,7 @@ services:
       - ./airflow/logs:/opt/airflow/logs
       - ./airflow/plugins:/opt/airflow/plugins
       - ./scripts:/opt/scripts
+      - ./checkpoints:/opt/checkpoints
       - ./jars:/opt/airflow/jars
       - ./requirements.txt:/opt/requirements.txt
     networks:
@@ -255,7 +262,13 @@ services:
     environment:
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
-      AIRFLOW__CORE__FERNET_KEY: ''
+      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-9mQjGmQ3a4WQxlpnPJJ4jQq8RNVsSg1DqgO1q7E9Yp8=}
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET_KEY:-library-project-dev-secret-key}
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,mysql,postgres,redis,kafka,kafka-2,minio}
+      OPENLIBRARY_TOTAL_RECORDS: ${OPENLIBRARY_TOTAL_RECORDS:-10000}
+      OPENLIBRARY_API_RETRIES: ${OPENLIBRARY_API_RETRIES:-2}
       AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
       AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
     volumes:
@@ -263,6 +276,7 @@ services:
       - ./airflow/logs:/opt/airflow/logs
       - ./airflow/plugins:/opt/airflow/plugins
       - ./scripts:/opt/scripts
+      - ./checkpoints:/opt/checkpoints
       - ./jars:/opt/airflow/jars
       - ./requirements.txt:/opt/requirements.txt
     networks:

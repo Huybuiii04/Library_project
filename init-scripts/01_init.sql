@@ -34,6 +34,26 @@ CREATE TABLE IF NOT EXISTS orders (
     INDEX idx_payment_method_id (payment_method_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- Books/product source table populated by Open Library crawler
+CREATE TABLE IF NOT EXISTS books (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    work_key VARCHAR(50) UNIQUE,
+    title TEXT,
+    author_name TEXT,
+    author_key TEXT,
+    first_publish_year INT,
+    isbn TEXT,
+    language TEXT,
+    cover_id VARCHAR(50),
+    unit_price DECIMAL(10, 2),
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_work_key (work_key),
+    INDEX idx_author_name (author_name(255)),
+    INDEX idx_first_publish_year (first_publish_year),
+    INDEX idx_unit_price (unit_price)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- Order details table
 CREATE TABLE IF NOT EXISTS order_details (
     id INT PRIMARY KEY AUTO_INCREMENT,

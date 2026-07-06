@@ -2,6 +2,7 @@
 
 import logging
 import multiprocessing
+import os
 from pathlib import Path
 
 import redis
@@ -20,12 +21,17 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # Redis configuration
-redis_dynamic = redis.Redis(host="localhost", port=6379, db=1, decode_responses=True)
+redis_dynamic = redis.Redis(
+    host=os.getenv("REDIS_HOST", "localhost"),
+    port=int(os.getenv("REDIS_PORT", 6379)),
+    db=int(os.getenv("REDIS_DB", 1)),
+    decode_responses=True,
+)
 
 
 def check_and_trigger(order_id, producer):
     """Check if order is complete and trigger processing."""
-    if redis_dynamic.get(f"order_status:{order_id}") == "checking":
+    if redis_dynamic.get(f"order_status:{order_id}") == "completed":
         return
          
     order_info = redis_dynamic.hgetall(f"order_info:{order_id}")
@@ -38,15 +44,14 @@ def check_and_trigger(order_id, producer):
     
     if len(current_products) == num_products:
         logger.info(f"[ORDER_COMPLETE] {order_id} with {num_products} products")
-        producer.send("order_final", {
+        producer.send("order_final", key=order_id, value={
             "order_id": order_id,
             "customer_id": order_info["customer_id"],
             "payment_method_id": order_info["payment_method_id"],
             "product_ids": list(current_products),
-        })
+        }).get(timeout=10)
     
-        redis_dynamic.set(f"order_status:{order_id}", "checking")
-        redis_dynamic.expire(f"order_status:{order_id}", 300)  # 5 minutes TTL
+        redis_dynamic.set(f"order_status:{order_id}", "completed")
         
         redis_dynamic.delete(f"order_info:{order_id}")
         redis_dynamic.delete(f"ordered_products:{order_id}")
@@ -57,18 +62,35 @@ def check_and_trigger(order_id, producer):
 def process_message(message, producer):
     """Process order message from Kafka."""
     try:
+        if message.value is None:
+            return
+
         order_payload = message.value.get("payload", {})
-        if "after" not in order_payload:
+        op = order_payload.get("op")
+
+        if op == "d":
+            before = order_payload.get("before") or {}
+            order_id = before.get("id")
+            if order_id:
+                redis_dynamic.delete(f"order_info:{order_id}", f"ordered_products:{order_id}", f"order_status:{order_id}")
+                logger.info(f"[ORDER_DELETED] {order_id} cache cleared")
+            return
+
+        if op not in ("c", "u", "r") or "after" not in order_payload:
             logger.warning(f"Invalid message structure: {message.value}")
             return
         
-        order_data = order_payload["after"]
-        order_id = order_data["id"]
-        customer_id = order_data["customer_id"]
-        payment_method_id = order_data["payment_method_id"]
-        num_products = order_data["num_products"]
+        order_data = order_payload.get("after") or {}
+        order_id = order_data.get("id")
+        customer_id = order_data.get("customer_id")
+        payment_method_id = order_data.get("payment_method_id")
+        num_products = order_data.get("num_products")
+
+        if not order_id or customer_id is None or payment_method_id is None or num_products is None:
+            logger.warning(f"Invalid order payload: {order_data}")
+            return
         
-        if redis_dynamic.get(f"order_status:{order_id}") == "checking":
+        if redis_dynamic.get(f"order_status:{order_id}") == "completed":
             return
         
         redis_dynamic.hset(f"order_info:{order_id}", mapping={
@@ -88,8 +110,7 @@ def order_info_worker(worker_id: int):
     """Worker process to consume order messages."""
     logger.info(f"Starting order_info_worker {worker_id}")
     
-    # Use external Kafka ports for localhost connection
-    bootstrap_servers = ["localhost:9093", "localhost:9095"]
+    bootstrap_servers = os.getenv("KAFKA_BOOTSTRAP", "localhost:9093,localhost:9095").split(",")
     kafka_client = KafkaHandler(bootstrap_servers)
     producer = kafka_client.create_producer()
     consumer = kafka_client.create_consumer(
