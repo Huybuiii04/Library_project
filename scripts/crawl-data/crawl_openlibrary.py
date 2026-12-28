@@ -25,9 +25,9 @@ logging.basicConfig(
 BASE_URL = "https://openlibrary.org/search.json?q=fiction&limit={}&offset={}"
 LIMIT = 100  
 TOTAL_RECORDS = int(os.getenv("OPENLIBRARY_TOTAL_RECORDS", "100000"))
-CONCURRENCY = 4  # Tăng nhẹ concurrency
+CONCURRENCY = 4  
 MAX_BATCH_SIZE = 500
-REQUEST_DELAY = 1.5  # Giảm nhẹ delay xuống 1.5 giây  
+REQUEST_DELAY = 1.5  
 API_RETRIES = max(1, int(os.getenv("OPENLIBRARY_API_RETRIES", "8")))
 
 SEMAPHORE = asyncio.Semaphore(CONCURRENCY)
@@ -45,16 +45,18 @@ def extract_list_str(data, key, default=""):
         return ", ".join([str(x) for x in data[:5]])  # Limit to first 5 items
     return default
 
+
 async def fetch_books(session, offset):
     """Fetch books from Open Library API at given offset."""
     global last_request_time
     
     # Rate limiting: ensure at least REQUEST_DELAY seconds between requests
-    now = asyncio.get_event_loop().time()
-    sleep_time = max(0, REQUEST_DELAY - (now - last_request_time))
-    if sleep_time > 0:
-        await asyncio.sleep(sleep_time)
-    last_request_time = asyncio.get_event_loop().time()
+    # Reserve the slot before awaiting so concurrent tasks cannot share it.
+    now = asyncio.get_running_loop().time()
+    request_time = max(now, last_request_time + REQUEST_DELAY)
+    last_request_time = request_time
+    if request_time > now:
+        await asyncio.sleep(request_time - now)
     
     url = BASE_URL.format(LIMIT, offset)
     timeout = aiohttp.ClientTimeout(total=180)
@@ -64,8 +66,14 @@ async def fetch_books(session, offset):
             async with session.get(url, timeout=timeout) as res:
                 if res.status == 200:
                     data = await res.json()
-                    logging.info(f"Offset {offset} fetched successfully")
-                    return data.get("docs", [])
+                    docs = data.get("docs", [])
+                    if docs or 0 < data.get("numFound", 0) <= offset:
+                        logging.info(f"Offset {offset} fetched successfully")
+                        return docs
+                    # Under load the API can answer 200 with no docs for a valid page.
+                    logging.warning(f"Offset {offset} returned no docs, attempt {attempt+1}/{API_RETRIES}")
+                    if attempt < API_RETRIES - 1:
+                        await asyncio.sleep(5 * (2 ** attempt))
                 elif res.status == 429:  # Rate limit
                     logging.warning(f"Offset {offset} rate limited (429), attempt {attempt+1}/{API_RETRIES}")
                     if attempt < API_RETRIES - 1:
@@ -132,6 +140,7 @@ async def crawl_async():
     
     books_buffer = []
     current_offset = start_offset
+    last_persisted_offset = start_offset
     
     async with aiohttp.ClientSession(trust_env=True) as session:
         tasks = []
@@ -148,33 +157,28 @@ async def crawl_async():
                 
                 logging.info(f"Processed offset {offset}, buffer size: {len(books_buffer)}")
                 
-                # Save checkpoint after successful batch
-                save_checkpoint(offset)
-                
                 # Insert to database when buffer reaches threshold
                 if len(books_buffer) >= MAX_BATCH_SIZE:
-                    try:
-                        rows_inserted = bulk_insert_books(books_buffer)
-                        logging.info(f"Inserted {rows_inserted} books to MySQL. Total in DB: {get_books_count()}")
-                        books_buffer = []  # Clear buffer after successful insert
-                    except Exception as e:
-                        logging.error(f"Failed to insert books: {str(e)}")
-                        # Don't clear buffer on failure, will retry in next iteration
+                    rows_inserted = bulk_insert_books(books_buffer)
+                    logging.info(f"Inserted {rows_inserted} books to MySQL. Total in DB: {get_books_count()}")
+                    books_buffer = []
+                    last_persisted_offset = offset
+                    save_checkpoint(last_persisted_offset)
         
         # Process remaining tasks
         if tasks:
             results = await asyncio.gather(*tasks)
             books_fetched = sum(results)
             logging.info(f"Processed final batch at offset {current_offset}, buffer size: {len(books_buffer)}")
-            save_checkpoint(current_offset)
         
         # Insert remaining books in buffer
         if books_buffer:
-            try:
-                rows_inserted = bulk_insert_books(books_buffer)
-                logging.info(f"Inserted final {rows_inserted} books to MySQL. Total in DB: {get_books_count()}")
-            except Exception as e:
-                logging.error(f"Failed to insert final batch: {str(e)}")
+            rows_inserted = bulk_insert_books(books_buffer)
+            logging.info(f"Inserted final {rows_inserted} books to MySQL. Total in DB: {get_books_count()}")
+            books_buffer = []
+
+        # Everything is persisted: the next run starts a new full crawl.
+        save_checkpoint(0)
     
     logging.info(f"Crawl completed. Total books in database: {get_books_count()}")
 

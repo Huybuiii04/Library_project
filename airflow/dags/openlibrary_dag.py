@@ -23,11 +23,12 @@ default_args = {
 }
 
 dag = DAG(
-    'openlibrary_crawler_v8',
+    'openlibrary_crawler',
     default_args=default_args,
     description='Crawl Open Library API and store in MySQL',
     schedule_interval='@daily',  # Run daily
     catchup=False,
+    max_active_runs=1,  # Runs share one checkpoint file
     tags=['crawler', 'openlibrary', 'mysql'],
 )
 

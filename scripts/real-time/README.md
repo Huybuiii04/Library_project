@@ -86,13 +86,14 @@ python scripts/real-time/order_details.py
 **Chức năng:**
 - Consume messages từ Kafka topic: `mysql.project_db.orders`
 - Đọc CDC events (INSERT, UPDATE, DELETE từ MySQL orders table)
-- Cache order info vào Redis với key: `order:{order_id}`
+- Cache order info vào Redis với key: `order_info:{order_id}`
 - Kiểm tra xem tất cả order_details đã ready chưa
 
-**Auto-offset management:**
-- Consumer group: `order-consumer-group`
-- Auto commit offset sau khi process thành công
-- Nếu crash, sẽ resume từ offset cuối cùng đã commit
+**Offset management:**
+- Consumer group: `order_info_tracker`
+- Auto commit tắt.
+- Script commit offset thủ công sau khi process batch thành công.
+- Nếu crash trước commit, Kafka sẽ replay message.
 
 **CDC Event Structure mà script nhận được:**
 ```python
@@ -141,10 +142,11 @@ Order 550e8400-xxx: Waiting for 5 products...
 - Update Redis với product info cho mỗi order
 - Trigger khi đủ products cho 1 order
 
-**Auto-offset management:**
-- Consumer group: `order-details-consumer-group`
-- Auto commit offset
-- Resume từ last committed offset khi restart
+**Offset management:**
+- Consumer group: `order_products_tracker`
+- Auto commit tắt.
+- Script commit offset thủ công sau khi process batch thành công.
+- Nếu crash trước commit, Kafka sẽ replay message.
 
 **CDC Event Structure:**
 ```python
@@ -154,7 +156,7 @@ Order 550e8400-xxx: Waiting for 5 products...
         "order_id": "order-uuid-xxx",
         "product_id": "product-uuid",
         "quantity": 2,
-        "price": 99.99
+        "subtotal": 99.99
     },
     "op": "c",
     "source": {
@@ -211,13 +213,13 @@ Kafka Topics (có sẵn data từ CDC)
        ↓
    order.py ← Consume từ mysql.project_db.orders
        ↓
-   Redis: order:{id} = {customer_id, num_products, ...}
+   Redis: order_info:{id} = {customer_id, payment_method_id, num_products}
        ↓
    Chờ order_details...
        ↓
    order_details.py ← Consume từ mysql.project_db.order_details
        ↓
-   Redis: order:{id}:products = [product1, product2, ...]
+   Redis: ordered_products:{id} = {product1, product2, ...}
        ↓
    Khi đủ products → Trigger processing
        ↓
@@ -241,7 +243,7 @@ python scripts/real-time/order_details.py
 
 **Bước 2: Insert order mới vào MySQL**
 ```bash
-docker exec -i mysql-db mysql -uadmin -padmin project_db -e \
+docker exec -i mysql-db mysql -u$MYSQL_USER -p$MYSQL_PASSWORD project_db -e \
   "INSERT INTO orders (id, customer_id, store_id, payment_method_id, num_products) 
    VALUES (UUID(), 123, 1, 1, 3);"
 ```
@@ -253,12 +255,12 @@ docker exec -i mysql-db mysql -uadmin -padmin project_db -e \
 
 **Bước 4: Insert order_details**
 ```bash
-docker exec -i mysql-db mysql -uadmin -padmin project_db -e \
+docker exec -i mysql-db mysql -u$MYSQL_USER -p$MYSQL_PASSWORD project_db -e \
   "SET @order_id = (SELECT id FROM orders ORDER BY timestamp DESC LIMIT 1);
-   INSERT INTO order_details (id, order_id, product_id, quantity, price) VALUES
-   (UUID(), @order_id, UUID(), 1, 10.00),
-   (UUID(), @order_id, UUID(), 2, 20.00),
-   (UUID(), @order_id, UUID(), 1, 15.00);"
+   INSERT INTO order_details (order_id, product_id, quantity, subtotal, is_suggestion) VALUES
+   (@order_id, 1, 1, 10.00, false),
+   (@order_id, 2, 2, 20.00, false),
+   (@order_id, 3, 1, 15.00, false);"
 ```
 
 **Bước 5: Quan sát completion**
@@ -270,7 +272,7 @@ docker exec -i mysql-db mysql -uadmin -padmin project_db -e \
 
 ```bash
 # Update existing order
-docker exec -i mysql-db mysql -uadmin -padmin project_db -e \
+docker exec -i mysql-db mysql -u$MYSQL_USER -p$MYSQL_PASSWORD project_db -e \
   "UPDATE orders SET payment_method_id = 2 
    WHERE id = (SELECT id FROM (SELECT id FROM orders LIMIT 1) AS tmp);"
 ```
@@ -289,7 +291,7 @@ docker exec -i mysql-db mysql -uadmin -padmin project_db -e \
 ### Scenario 3: Delete Order
 
 ```bash
-docker exec -i mysql-db mysql -uadmin -padmin project_db -e \
+docker exec -i mysql-db mysql -u$MYSQL_USER -p$MYSQL_PASSWORD project_db -e \
   "DELETE FROM order_details WHERE order_id = 'some-uuid';
    DELETE FROM orders WHERE id = 'some-uuid';"
 ```
@@ -329,7 +331,7 @@ docker exec kafka-broker kafka-run-class kafka.tools.GetOffsetShell \
 ```bash
 docker exec kafka-broker kafka-consumer-groups \
   --bootstrap-server localhost:9092 \
-  --describe --group order-consumer-group
+  --describe --group order_info_tracker
 ```
 
 **Fix:** Restart Debezium connector
@@ -345,7 +347,7 @@ curl -X POST http://localhost:8083/connectors/mysql-source-connector/restart
 ```bash
 docker exec kafka-broker kafka-consumer-groups \
   --bootstrap-server localhost:9092 \
-  --describe --group order-consumer-group
+  --describe --group order_info_tracker
 ```
 
 **Fix options:**
@@ -378,7 +380,7 @@ docker exec redis-cache redis-cli
 
 **Check MySQL binlog:**
 ```bash
-docker exec mysql-db mysql -uadmin -padmin -e "SHOW MASTER STATUS;"
+docker exec mysql-db mysql -u$MYSQL_USER -p$MYSQL_PASSWORD -e "SHOW MASTER STATUS;"
 # File và Position phải thay đổi sau INSERT/UPDATE
 ```
 
@@ -458,7 +460,7 @@ docker exec kafka-broker kafka-consumer-groups \
 # Get details for specific group
 docker exec kafka-broker kafka-consumer-groups \
   --bootstrap-server localhost:9092 \
-  --describe --group order-consumer-group \
+  --describe --group order_info_tracker \
   --verbose
 ```
 
@@ -509,7 +511,7 @@ This script:
 3. When order details are created, they go to `mysql.project_db.order_details` topic
 4. `order_details.py` consumes and stores product IDs in Redis
 5. Both scripts call `check_and_trigger()` to verify if order is complete
-6. When complete, a consolidated message is sent to `order_ready_for_checking` topic
+6. When complete, a consolidated message is sent to `order_final` topic
 
 ## Redis Keys Structure
 
@@ -519,13 +521,13 @@ order_info:{order_id} -> Hash
   - payment_method_id
   - num_products
 
-ordered_products:{order_id} -> Set
-  - product_id_1
-  - product_id_2
-  - ...
+ordered_products:{order_id} -> Hash
+  - order_details.id -> product_id
 
 order_status:{order_id} -> String
-  - "checking" (when order is being processed)
+  - "completed:<content hash>"; an edited order is emitted again, so consumers should upsert by order_id
+
+All keys expire after ORDER_STATE_TTL_SECONDS (default 8 days).
 ```
 
 ## Monitoring

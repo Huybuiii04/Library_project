@@ -43,8 +43,8 @@ def create_spark_session() -> SparkSession:
         .config("spark.executor.cores", "2") \
         .config("spark.cores.max", "4") \
         .config("spark.hadoop.fs.s3a.endpoint", "http://minio:9000") \
-        .config("spark.hadoop.fs.s3a.access.key", "admin") \
-        .config("spark.hadoop.fs.s3a.secret.key", "admin123") \
+        .config("spark.hadoop.fs.s3a.access.key", os.getenv("MINIO_ACCESS_KEY") or os.environ["MINIO_ROOT_USER"]) \
+        .config("spark.hadoop.fs.s3a.secret.key", os.getenv("MINIO_SECRET_KEY") or os.environ["MINIO_ROOT_PASSWORD"]) \
         .config("spark.hadoop.fs.s3a.path.style.access", "true") \
         .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem") \
         .config("spark.sql.warehouse.dir", "s3a://gold/warehouse") \
@@ -94,9 +94,10 @@ def gold_dim_payment_method(spark: SparkSession):
         col("payment_method_id"),
         col("method_name"),
         col("bank"),
-        when(col("method_name").like("%Credit%"), "Credit Card")
-            .when(col("method_name").like("%Debit%"), "Debit Card")
-            .when(col("method_name").like("%Cash%"), "Cash")
+        when(lower(col("method_name")).like("%credit%"), "Credit Card")
+            .when(lower(col("method_name")).like("%debit%"), "Debit Card")
+            .when(lower(col("method_name")).like("%cash%"), "Cash")
+            .when(lower(col("method_name")).like("%transfer%"), "Bank Transfer")
             .otherwise("Other").alias("payment_type"),
         lit(1).alias("is_active"),
         current_timestamp().alias("dim_created_at"),
@@ -119,15 +120,16 @@ def gold_dim_product(spark: SparkSession):
     """Create dim_product dimension table"""
     logger.info("=== [GOLD] Building dim_product ===")
     
-    silver_order_details = spark.read.parquet("s3a://silver/order_details")
-    
-    # Extract unique products
-    dim_product = silver_order_details.select("product_id").distinct() \
-        .withColumn("product_name", concat(lit("Product_"), col("product_id"))) \
-        .withColumn("category", lit("General")) \
-        .withColumn("subcategory", lit("Standard")) \
-        .withColumn("brand", lit("Unknown")) \
-        .withColumn("price", lit(0.0)) \
+    silver_books = spark.read.parquet("s3a://silver/books")
+
+    dim_product = silver_books.select(
+        col("product_id"),
+        col("title").alias("product_name"),
+        lit("Books").alias("category"),
+        coalesce(col("language"), lit("Unknown")).alias("subcategory"),
+        coalesce(col("author_name"), lit("Unknown")).alias("brand"),
+        coalesce(col("unit_price"), lit(0).cast("decimal(10,2)")).alias("price"),
+    ) \
         .withColumn("product_status", lit("Active")) \
         .withColumn("dim_created_at", current_timestamp()) \
         .withColumn("dim_updated_at", current_timestamp())
@@ -148,9 +150,9 @@ def gold_dim_date(spark: SparkSession):
     """Create dim_date dimension table with date attributes"""
     logger.info("=== [GOLD] Building dim_date ===")
     
-    # Generate date range (3 years: 2024-2027)
+    # From 2024 to five years ahead, so the range never runs out
     start_date = datetime(2024, 1, 1)
-    end_date = datetime(2027, 12, 31)
+    end_date = datetime(datetime.now().year + 5, 12, 31)
     
     dates = []
     current = start_date
@@ -215,9 +217,9 @@ def gold_fact_orders(spark: SparkSession):
     # Aggregate order details (count products per order)
     order_aggregates = silver_order_details.groupBy("order_id").agg(
         countDistinct("product_id").alias("product_count"),
+        spark_count("*").alias("line_count"),
         spark_sum("quantity").alias("total_quantity"),
-        spark_sum("subtotal").alias("total_amount"),
-        collect_list("product_id").alias("product_ids")
+        spark_sum("subtotal").alias("total_amount")
     )
     
     # Join with orders
@@ -237,7 +239,10 @@ def gold_fact_orders(spark: SparkSession):
     created_timestamp = col("order_created_at") if "order_created_at" in fact_orders.columns else \
         col("timestamp") if "timestamp" in fact_orders.columns else current_timestamp()
     
-    fact_orders = fact_orders.withColumn("order_status", lit("completed"))
+    fact_orders = fact_orders.withColumn(
+        "order_status",
+        when(coalesce(col("line_count"), lit(0)) == col("num_products"), "completed").otherwise("incomplete")
+    )
     
     # Select final fact table columns
     fact_orders_final = fact_orders.select(
@@ -248,7 +253,7 @@ def gold_fact_orders(spark: SparkSession):
         coalesce(col("product_count"), lit(0)).alias("product_count"),
         coalesce(col("num_products"), lit(0)).alias("expected_products"),
         coalesce(col("total_quantity"), lit(0)).alias("quantity_ordered"),
-        coalesce(col("total_amount"), lit(0.0)).alias("total_amount"),
+        coalesce(col("total_amount"), lit(0).cast("decimal(10,2)")).alias("total_amount"),
         col("order_status"),
         created_timestamp.alias("created_timestamp"),
         current_timestamp().alias("fact_created_at")
@@ -277,8 +282,8 @@ def gold_fact_order_products(spark: SparkSession):
         col("order_id"),
         col("product_id"),
         coalesce(col("quantity"), lit(1)).alias("quantity"),
-        when(col("quantity") > 0, col("subtotal") / col("quantity")).otherwise(lit(0.0)).alias("unit_price"),
-        coalesce(col("subtotal"), lit(0.0)).alias("line_total"),
+        when(col("quantity") > 0, col("subtotal") / col("quantity")).otherwise(lit(0)).cast("decimal(10,2)").alias("unit_price"),
+        coalesce(col("subtotal"), lit(0).cast("decimal(10,2)")).alias("line_total"),
         current_timestamp().alias("fact_created_at")
     )
     

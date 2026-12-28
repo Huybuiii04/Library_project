@@ -4,6 +4,29 @@ import logging
 import os
 from pathlib import Path
 
+
+def load_dotenv():
+    env_path = Path(__file__).resolve().parent.parent.parent / ".env"
+    if not env_path.exists():
+        return
+
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+load_dotenv()
+
+
+def require_env(name):
+    value = os.getenv(name)
+    if not value:
+        raise RuntimeError(f"{name} environment variable is required")
+    return value
+
 # Define BASE_DIR - root project directory
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
@@ -11,8 +34,8 @@ BASE_DIR = Path(__file__).resolve().parent.parent.parent
 MYSQL_CONFIG = {
     'host': os.getenv('MYSQL_HOST', 'mysql'),
     'port': int(os.getenv('MYSQL_PORT', 3306)),
-    'user': os.getenv('MYSQL_USER', 'admin'),
-    'password': os.getenv('MYSQL_PASSWORD', 'admin'),
+    'user': require_env('MYSQL_USER'),
+    'password': require_env('MYSQL_PASSWORD'),
     'database': os.getenv('MYSQL_DATABASE', 'project_db')
 }
 
@@ -93,7 +116,7 @@ def bulk_insert_books(books_data):
             isbn = VALUES(isbn),
             language = VALUES(language),
             cover_id = VALUES(cover_id),
-            unit_price = VALUES(unit_price)
+            unit_price = COALESCE(unit_price, VALUES(unit_price))
         """
         
         cursor.executemany(insert_query, books_data)
@@ -124,7 +147,7 @@ def get_books_count():
         return count
     except Error as e:
         logging.error(f"Error getting books count: {e}")
-        return 0
+        raise
     finally:
         if connection and connection.is_connected():
             cursor.close()

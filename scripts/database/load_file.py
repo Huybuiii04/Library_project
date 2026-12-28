@@ -53,46 +53,58 @@ def connect_database(user, password, host, database, port=3306, allow_local_infi
         print("Connect to database successfully!")
         return conn
     
-def load_data_to_table(cursor, table_name, csv_path, columns=None):
-    """Load CSV files to tables.
-    
+def detect_line_ending(csv_path):
+    """Return the SQL escape for the line ending used by the CSV file."""
+    with open(csv_path, "rb") as f:
+        return "\\r\\n" if f.readline().endswith(b"\r\n") else "\\n"
+
+
+def load_data_to_table(cursor, table_name, csv_path, columns, nullable=()):
+    """Upsert a CSV file into a table.
+
+    Rows go through a temporary table because LOAD DATA ... REPLACE deletes the
+    existing parent rows, which cascades to orders and order_details.
+
     Args:
         cursor: MySQL cursor
         table_name: Target table name
         csv_path: Path to CSV file
-        columns: Optional list of column names (in CSV order). If None, assumes CSV header matches table columns exactly.
+        columns: Column names in CSV order. The first one is the primary key.
+        nullable: Columns where an empty value or the text 'null' means NULL.
     """
     csv_path_str = csv_path.replace("\\", "/")
 
-    if columns:
-        # Specify columns explicitly for safety
-        columns_str = "(" + ", ".join(columns) + ")"
-        load_query = f"""
+    line_ending = detect_line_ending(csv_path)
+    staging = f"stg_{table_name}"
+    fields = ", ".join(f"@{c}" if c in nullable else f"`{c}`" for c in columns)
+    set_clause = ", ".join(f"`{c}` = NULLIF(NULLIF(TRIM(@{c}), ''), 'null')" for c in nullable)
+    column_list = ", ".join(f"`{c}`" for c in columns)
+    updates = ", ".join(f"`{c}` = VALUES(`{c}`)" for c in columns[1:])
+
+    load_query = f"""
         LOAD DATA LOCAL INFILE '{csv_path_str}'
-        REPLACE
-        INTO TABLE `{table_name}`
+        INTO TABLE `{staging}`
         FIELDS TERMINATED BY ','
         ENCLOSED BY '"'
-        LINES TERMINATED BY '\\n'
+        LINES TERMINATED BY '{line_ending}'
         IGNORE 1 ROWS
-        {columns_str};
-        """
-    else:
-        # Assume CSV columns match table columns exactly (risky if order differs)
-        load_query = f"""
-        LOAD DATA LOCAL INFILE '{csv_path_str}'
-        REPLACE
-        INTO TABLE `{table_name}`
-        FIELDS TERMINATED BY ','
-        ENCLOSED BY '"'
-        LINES TERMINATED BY '\\n'
-        IGNORE 1 ROWS;
-        """
+        ({fields})
+        {"SET " + set_clause if set_clause else ""}
+    """
 
     try:
+        cursor.execute(f"DROP TEMPORARY TABLE IF EXISTS `{staging}`")
+        cursor.execute(f"CREATE TEMPORARY TABLE `{staging}` LIKE `{table_name}`")
         cursor.execute(load_query)
+        cursor.execute(
+            f"INSERT INTO `{table_name}` ({column_list}) "
+            f"SELECT {column_list} FROM `{staging}` "
+            f"ON DUPLICATE KEY UPDATE {updates}"
+        )
+        cursor.execute(f"DROP TEMPORARY TABLE `{staging}`")
     except mysql.connector.Error as err:
         print(f"Error loading data to {table_name}: {err.msg}")
+        raise
     else:
         print(f"Data loaded into {table_name} from {csv_path}")
 
@@ -122,7 +134,8 @@ def main():
         cursor, 
         'payment_method', 
         str(BASE_DIR / 'data' / 'payment_method.csv'),
-        columns=['id', 'method_name', 'bank']
+        columns=['id', 'method_name', 'bank'],
+        nullable=('bank',)
     )
     conn.commit()
     print("Loaded payment methods data")

@@ -1,75 +1,52 @@
 # Database Setup Guide
 
+Run database scripts from project root after Docker services are up.
+
 ## Prerequisites
-```bash
-pip install mysql-connector-python faker
+
+Set required environment variables before running local scripts:
+
+```powershell
+$env:MYSQL_HOST='localhost'
+$env:MYSQL_USER='admin'
+$env:MYSQL_PASSWORD='<your-password>'
+$env:MYSQL_DATABASE='project_db'
 ```
 
-## Setup Steps
+## Upgrade An Existing Database
 
-### 1. Start MySQL container
-```cmd
-docker compose up -d mysql
+`init-scripts/01_init.sql` only runs on an empty MySQL volume. For an existing database, preview and then apply the missing columns and constraints:
+
+```powershell
+python scripts/database/migrate_schema.py
+python scripts/database/migrate_schema.py --apply
 ```
 
-### 2. Wait for MySQL to be ready (check logs)
-```cmd
-docker logs mysql-db
+## Load Lookup Data
+
+```powershell
+python scripts/database/load_file.py
 ```
 
-### 3. Load CSV data into MySQL
-```cmd
-python scripts\database\load_file.py
+Loads:
+
+- `data/customers.csv` -> `customers`
+- `data/payment_method.csv` -> `payment_method`
+
+## Generate Orders
+
+```powershell
+$env:MAX_ORDERS='1000'
+$env:ORDER_SLEEP_SECONDS='0'
+python scripts/database/generate_orders.py
 ```
 
-This will load:
-- `data/customers.csv` → `customers` table (1M rows)
-- `data/payment_method.csv` → `payment_method` table (13 rows)
+`generate_orders.py` requires books to exist first, because `order_details.product_id` references `books(id)`.
 
-### 4. Generate real-time orders (optional)
-```cmd
-python scripts\database\generate_orders.py
+## Verify
+
+```powershell
+docker exec mysql-db mysql -u$env:MYSQL_USER -p$env:MYSQL_PASSWORD project_db -e "SELECT COUNT(*) AS customers FROM customers; SELECT COUNT(*) AS payment_method FROM payment_method; SELECT COUNT(*) AS orders FROM orders; SELECT COUNT(*) AS order_details FROM order_details;"
 ```
 
-This will continuously generate orders with order details.
-Press `Ctrl+C` to stop.
-
-## Database Schema
-
-```
-CUSTOMERS                    ORDERS                     PAYMENT_METHOD
-├─ id (PK)                   ├─ id (PK)                 ├─ id (PK)
-├─ name                      ├─ timestamp               ├─ method_name
-├─ phone_number              ├─ customer_id (FK) ──→ CUSTOMERS.id
-├─ tier                      ├─ store_id                ├─ bank
-└─ updated_at                ├─ payment_method_id (FK)─→ PAYMENT_METHOD.id
-                             └─ num_products
-                                      │
-                                      ↓
-                             ORDER_DETAILS
-                             ├─ id (PK)
-                             ├─ order_id (FK) ──→ ORDERS.id
-                             ├─ product_id
-                             ├─ quantity
-                             ├─ subtotal
-                             └─ is_suggestion
-```
-
-## Verify Data
-
-```sql
--- Check loaded data
-SELECT COUNT(*) FROM customers;
-SELECT COUNT(*) FROM payment_method;
-
--- Check generated orders
-SELECT COUNT(*) FROM orders;
-SELECT COUNT(*) FROM order_details;
-
--- Sample query
-SELECT o.id, o.timestamp, c.name, pm.method_name, o.num_products
-FROM orders o
-JOIN customers c ON o.customer_id = c.id
-JOIN payment_method pm ON o.payment_method_id = pm.id
-LIMIT 10;
-```
+Do not commit real passwords. Keep local credentials in ignored `.env` or shell environment.

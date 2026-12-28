@@ -76,7 +76,7 @@ Start Debezium + consumers truoc -> generate/insert orders sau
 | Kafka Connect | `kafka-connect` | `8083` | Chay Debezium connector |
 | Redis | `redis-cache` | `6379` | Cache + dedup realtime |
 | MinIO | `minio-storage` | `9000`, `9001` | S3-compatible data lake |
-| Spark master | `spark-master` | `7077`, `8080` | Spark cluster master |
+| Spark master | `spark-master` | `7077`, `18080` | Spark cluster master |
 | Spark worker | `spark-worker` | `8081` | Spark executor worker |
 | Airflow webserver | `airflow-webserver` | `8082` | Airflow UI |
 | Airflow scheduler | `airflow-scheduler` | - | Schedule DAG |
@@ -157,6 +157,7 @@ Start Debezium + consumers truoc -> generate/insert orders sau
 │   │   └── checkpoint.py
 │   ├── database/
 │   │   ├── load_file.py
+│   │   ├── migrate_schema.py
 │   │   └── generate_orders.py
 │   ├── batch/
 │   │   ├── bronze_layer.py
@@ -186,11 +187,42 @@ cd D:\Data\Library_project
 
 ### 1. Cai Python dependencies
 
+Dependencies nay dung cho local scripts/tests. Airflow va Spark chay trong Docker; Airflow container tu cai `/opt/requirements.txt`, Spark dung env tu `docker-compose.yml`.
+
 ```powershell
 python -m pip install -r requirements.txt
 ```
 
-### 2. Start Docker stack
+### 2. Chuan bi `.env`
+
+Docker Compose doc `.env` tu project root. Neu chua co file `.env`, copy tu `.env.example` roi set password/key that.
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Can co cac nhom env chinh:
+
+```env
+MYSQL_HOST=localhost
+MYSQL_USER=admin
+MYSQL_PASSWORD=admin
+MYSQL_ROOT_PASSWORD=admin
+MINIO_ROOT_USER=admin
+MINIO_ROOT_PASSWORD=admin
+AIRFLOW_USER=admin
+AIRFLOW_PASSWORD=admin
+AIRFLOW_DB_PASSWORD=admin
+AIRFLOW_FERNET_KEY=<valid-fernet-key>
+AIRFLOW_WEBSERVER_SECRET_KEY=admin
+```
+
+Trong Docker, `docker-compose.yml` tu set:
+- Airflow crawler dung `MYSQL_HOST=mysql`.
+- Spark batch dung `MYSQL_HOST=mysql` va MinIO env.
+- Local scripts van dung `MYSQL_HOST=localhost`.
+
+### 3. Start Docker stack
 
 ```powershell
 docker compose up -d
@@ -202,7 +234,7 @@ Check:
 docker compose ps
 ```
 
-### 3. Check Kafka Connect
+### 4. Check Kafka Connect
 
 ```powershell
 curl.exe http://localhost:8083/connectors
@@ -226,12 +258,12 @@ Phai thay:
 connector RUNNING
 ```
 
-### 4. Cap quyen MySQL cho Debezium
+### 5. Cap quyen MySQL cho Debezium
 
 Chay lenh nay neu connector bi loi privilege:
 
 ```powershell
-docker exec mysql-db mysql -uroot -padmin -e "GRANT RELOAD, FLUSH_TABLES, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'admin'@'%'; FLUSH PRIVILEGES;"
+docker exec mysql-db mysql -uroot -p$env:MYSQL_ROOT_PASSWORD -e "GRANT RELOAD, FLUSH_TABLES, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO '$env:MYSQL_USER'@'%'; FLUSH PRIVILEGES;"
 ```
 
 Restart connector:
@@ -240,14 +272,14 @@ Restart connector:
 curl.exe -X POST http://localhost:8083/connectors/mysql-source-connector/restart
 ```
 
-### 5. Load customers va payment methods
+### 6. Load customers va payment methods
 
 ```powershell
 $env:MYSQL_HOST='localhost'
 python scripts/database/load_file.py
 ```
 
-### 6. Crawl/load books
+### 7. Crawl/load books
 
 Airflow DAG:
 
@@ -257,8 +289,8 @@ docker exec -it airflow-webserver airflow dags trigger openlibrary_crawler
 
 Quan trong:
 - Neu `openlibrary.org` bi timeout, khong co data sach that.
-- Project hien tai mac dinh **khong force offline** de tranh ghi `Offline Book ...` gia.
-- Neu muon test offline, set `OPENLIBRARY_FORCE_OFFLINE=true` trong `.env` roi restart Airflow.
+- Crawler khong co che do offline: loi mang thi task fail va resume tu checkpoint o lan retry.
+- Neu hay gap HTTP 503, tang `OPENLIBRARY_API_RETRIES` trong `.env` (mac dinh 5) roi chay lai `docker compose up -d`.
 
 Test OpenLibrary tu container:
 
@@ -268,7 +300,7 @@ docker exec airflow-webserver python -c "import urllib.request; print(urllib.req
 
 Neu tra `200`, co the crawl data that.
 
-### 7. Generate orders
+### 8. Generate orders
 
 Chi generate sau khi `books`, `customers`, `payment_method` da co data.
 
@@ -282,33 +314,33 @@ python scripts/database/generate_orders.py
 Check MySQL:
 
 ```powershell
-docker exec mysql-db mysql -uadmin -padmin project_db -e "SELECT COUNT(*) AS books FROM books; SELECT COUNT(*) AS customers FROM customers; SELECT COUNT(*) AS payment_method FROM payment_method; SELECT COUNT(*) AS orders FROM orders; SELECT COUNT(*) AS order_details FROM order_details;"
+docker exec mysql-db mysql -u$env:MYSQL_USER -p$env:MYSQL_PASSWORD project_db -e "SELECT COUNT(*) AS books FROM books; SELECT COUNT(*) AS customers FROM customers; SELECT COUNT(*) AS payment_method FROM payment_method; SELECT COUNT(*) AS orders FROM orders; SELECT COUNT(*) AS order_details FROM order_details;"
 ```
 
-### 8. Run batch ETL
+### 9. Run batch ETL
 
 Khong chay batch bang `python scripts/batch/*.py` tren Windows.
 
-Chay trong Spark container:
+Chay trong Spark container. `spark-master` co san env MySQL/MinIO tu `docker-compose.yml`.
 
 ```powershell
-docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/bronze_layer.py
+docker exec spark-master /opt/spark/bin/spark-submit --conf spark.jars.ivy=/tmp/.ivy2 --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/bronze_layer.py
 ```
 
 ```powershell
-docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/silver_layer.py
+docker exec spark-master /opt/spark/bin/spark-submit --conf spark.jars.ivy=/tmp/.ivy2 --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/silver_layer.py
 ```
 
 ```powershell
-docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/gold_layer.py
+docker exec spark-master /opt/spark/bin/spark-submit --conf spark.jars.ivy=/tmp/.ivy2 --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/gold_layer.py
 ```
 
-### 9. Run realtime consumers
+### 10. Run realtime consumers
 
 Mo terminal PowerShell 1:
 
 ```powershell
-$env:KAFKA_BOOTSTRAP='localhost:9093,localhost:9095'
+$env:KAFKA_BOOTSTRAP='127.0.0.1:9093,127.0.0.1:9095'
 $env:REDIS_HOST='localhost'
 python scripts/real-time/order.py
 ```
@@ -316,7 +348,7 @@ python scripts/real-time/order.py
 Mo terminal PowerShell 2:
 
 ```powershell
-$env:KAFKA_BOOTSTRAP='localhost:9093,localhost:9095'
+$env:KAFKA_BOOTSTRAP='127.0.0.1:9093,127.0.0.1:9095'
 $env:REDIS_HOST='localhost'
 python scripts/real-time/order_details.py
 ```
@@ -324,17 +356,17 @@ python scripts/real-time/order_details.py
 Neu dung CMD, dung `set`, khong dung `$env`:
 
 ```cmd
-set KAFKA_BOOTSTRAP=localhost:9093,localhost:9095
+set KAFKA_BOOTSTRAP=127.0.0.1:9093,127.0.0.1:9095
 set REDIS_HOST=localhost
 python scripts/real-time/order_details.py
 ```
 
-### 10. Test realtime bang order moi
+### 11. Test realtime bang order moi
 
 Sau khi Debezium va consumers da chay, insert order moi:
 
 ```powershell
-docker exec mysql-db mysql -uadmin -padmin project_db -e "SET @oid=UUID(); INSERT INTO orders (id, timestamp, customer_id, store_id, payment_method_id, num_products) VALUES (@oid, NOW(), 1, 1, 1, 2); INSERT INTO order_details (order_id, product_id, quantity, subtotal, is_suggestion) VALUES (@oid, 1, 1, 13.82, false), (@oid, 2, 2, 27.66, false); SELECT @oid AS test_order_id;"
+docker exec mysql-db mysql -u$env:MYSQL_USER -p$env:MYSQL_PASSWORD project_db -e "SET @oid=UUID(); INSERT INTO orders (id, timestamp, customer_id, store_id, payment_method_id, num_products) VALUES (@oid, NOW(), 1, 1, 1, 2); INSERT INTO order_details (order_id, product_id, quantity, subtotal, is_suggestion) VALUES (@oid, 1, 1, 13.82, false), (@oid, 2, 2, 27.66, false); SELECT @oid AS test_order_id;"
 ```
 
 Check output:
@@ -624,7 +656,7 @@ order_products_tracker
 
 Vai tro:
 - Doc product trong order.
-- Add product vao Redis set:
+- Luu product vao Redis hash (id dong -> product_id):
 
 ```txt
 ordered_products:{order_id}
@@ -646,22 +678,17 @@ ordered_products:{order_id}
 order_status:{order_id}
 ```
 
-`order_status:{order_id}` dung de dedup:
-
-```txt
-emitting
-completed
-```
+`order_status:{order_id}` dung de dedup, gia tri la `completed:<hash noi dung>`.
 
 Flow dedup:
 
 ```txt
-SETNX order_status:{order_id} emitting
-send order_final
-set order_status:{order_id} completed
+lock order_lock:{order_id}
+neu hash khac order_status -> send order_final, luu hash moi
 ```
 
-Neu worker khac thay key da ton tai, no khong emit nua.
+Order khong doi thi khong emit lai. Order bi sua thi emit lai ban moi nhat, nen consumer cua `order_final` can upsert theo `order_id`.
+Cac key het han sau `ORDER_STATE_TTL_SECONDS` (mac dinh 8 ngay).
 
 ### `order_final`
 
@@ -702,7 +729,7 @@ Host: localhost
 Port: 3306
 Database: project_db
 Username: admin
-Password: admin
+Password: <MYSQL_PASSWORD>
 ```
 
 Tables thay trong DBeaver:
@@ -736,7 +763,7 @@ Luu y:
 ```txt
 URL: http://localhost:9001
 Username: admin
-Password: admin123
+Password: <MINIO_ROOT_PASSWORD>
 ```
 
 Buckets:
@@ -744,6 +771,7 @@ Buckets:
 ```txt
 bronze
 silver
+gold
 lookup-data
 order-info
 ```
@@ -753,7 +781,7 @@ order-info
 ```txt
 URL: http://localhost:8082
 Username: admin
-Password: admin
+Password: <AIRFLOW_PASSWORD>
 ```
 
 DAG:
@@ -771,7 +799,7 @@ URL: http://localhost:8084
 ### Spark UI
 
 ```txt
-URL: http://localhost:8080
+URL: http://localhost:18080
 ```
 
 ---
@@ -821,7 +849,7 @@ docker exec redis-cache redis-cli -n 1 KEYS "order_status:*"
 ### Check MySQL counts
 
 ```powershell
-docker exec mysql-db mysql -uadmin -padmin project_db -e "SELECT COUNT(*) AS books FROM books; SELECT COUNT(*) AS customers FROM customers; SELECT COUNT(*) AS payment_method FROM payment_method; SELECT COUNT(*) AS orders FROM orders; SELECT COUNT(*) AS order_details FROM order_details;"
+docker exec mysql-db mysql -u$env:MYSQL_USER -p$env:MYSQL_PASSWORD project_db -e "SELECT COUNT(*) AS books FROM books; SELECT COUNT(*) AS customers FROM customers; SELECT COUNT(*) AS payment_method FROM payment_method; SELECT COUNT(*) AS orders FROM orders; SELECT COUNT(*) AS order_details FROM order_details;"
 ```
 
 ### Run tests
@@ -839,7 +867,7 @@ python -m pytest tests
 Lenh nay xoa `orders`, `order_details`, `books`.
 
 ```powershell
-docker exec mysql-db mysql -uadmin -padmin project_db -e "SET FOREIGN_KEY_CHECKS=0; TRUNCATE TABLE order_details; TRUNCATE TABLE orders; TRUNCATE TABLE books; SET FOREIGN_KEY_CHECKS=1;"
+docker exec mysql-db mysql -u$env:MYSQL_USER -p$env:MYSQL_PASSWORD project_db -e "SET FOREIGN_KEY_CHECKS=0; TRUNCATE TABLE order_details; TRUNCATE TABLE orders; TRUNCATE TABLE books; SET FOREIGN_KEY_CHECKS=1;"
 ```
 
 Xoa checkpoint crawler:
@@ -894,7 +922,7 @@ HADOOP_HOME unset
 Dung:
 
 ```powershell
-docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/bronze_layer.py
+docker exec spark-master /opt/spark/bin/spark-submit --conf spark.jars.ivy=/tmp/.ivy2 --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/bronze_layer.py
 ```
 
 ### 2. PowerShell multiline dung sai ky tu
@@ -913,6 +941,7 @@ Dung:
 
 ```powershell
 docker exec spark-master /opt/spark/bin/spark-submit `
+  --conf spark.jars.ivy=/tmp/.ivy2 `
   --master spark://spark-master:7077 `
   --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 `
   /opt/scripts/batch/bronze_layer.py
@@ -931,7 +960,7 @@ Loi:
 Fix:
 
 ```powershell
-docker exec -u root spark-master sh -c "mkdir -p /home/spark/.ivy2/cache /home/spark/.ivy2/jars && chown -R spark:spark /home/spark/.ivy2"
+--conf spark.jars.ivy=/tmp/.ivy2
 ```
 
 ### 4. S3A class not found
@@ -967,7 +996,7 @@ Access denied; you need RELOAD or FLUSH_TABLES privilege
 Fix:
 
 ```powershell
-docker exec mysql-db mysql -uroot -padmin -e "GRANT RELOAD, FLUSH_TABLES, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'admin'@'%'; FLUSH PRIVILEGES;"
+docker exec mysql-db mysql -uroot -p$env:MYSQL_ROOT_PASSWORD -e "GRANT RELOAD, FLUSH_TABLES, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO '$env:MYSQL_USER'@'%'; FLUSH PRIVILEGES;"
 curl.exe -X POST http://localhost:8083/connectors/mysql-source-connector/restart
 ```
 
@@ -987,13 +1016,13 @@ Generate/insert orders sau
 PowerShell:
 
 ```powershell
-$env:KAFKA_BOOTSTRAP='localhost:9093,localhost:9095'
+$env:KAFKA_BOOTSTRAP='127.0.0.1:9093,127.0.0.1:9095'
 ```
 
 CMD:
 
 ```cmd
-set KAFKA_BOOTSTRAP=localhost:9093,localhost:9095
+set KAFKA_BOOTSTRAP=127.0.0.1:9093,127.0.0.1:9095
 ```
 
 ### 8. OpenLibrary ra timeout
@@ -1005,20 +1034,6 @@ docker exec airflow-webserver python -c "import urllib.request; print(urllib.req
 ```
 
 Neu timeout, Docker/container khong ra duoc `openlibrary.org:443`. Can sua proxy/VPN/DNS Docker.
-
-Neu bat `OPENLIBRARY_FORCE_OFFLINE=true`, data se co dang:
-
-```txt
-Offline Book 1
-Offline Author 1
-```
-
-Neu muon data that, phai de:
-
-```env
-OPENLIBRARY_FORCE_OFFLINE=false
-OPENLIBRARY_OFFLINE_FALLBACK=false
-```
 
 ---
 
