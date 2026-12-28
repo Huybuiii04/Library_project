@@ -24,8 +24,8 @@ pip install -r requirements.txt
 export MYSQL_HOST=localhost
 export MYSQL_PORT=3306
 export MYSQL_USER=admin
-export MYSQL_PASSWORD=admin
-export MYSQL_DATABASE=admin
+export MYSQL_PASSWORD=<your-password>
+export MYSQL_DATABASE=project_db
 
 # Run crawler
 python crawl_openlibrary.py
@@ -35,23 +35,16 @@ python crawl_openlibrary.py
 
 Script đã được tích hợp vào Airflow DAG tại `airflow/dags/openlibrary_dag.py`
 
+Airflow chạy trong Docker. `docker-compose.yml` truyền sẵn `MYSQL_HOST=mysql`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DATABASE`, `MYSQL_PORT=3306` vào `airflow-webserver` và `airflow-scheduler`.
+
 ### Truy cập Airflow UI
 - URL: http://localhost:8082
 - Username: admin
-- Password: admin
+- Password: `<AIRFLOW_PASSWORD>`
 
 ### Cài đặt dependencies trong Airflow
 
-```bash
-# Exec vào container
-docker exec -it airflow-webserver bash
-
-# Install packages
-pip install -r ../../requirements.txt
-
-# Hoặc từ requirements.txt (nằm ở root project)
-pip install -r /opt/requirements.txt
-```
+`docker-compose.yml` cài `/opt/requirements.txt` khi start `airflow-webserver` và `airflow-scheduler`; không cần cài local cho Airflow.
 
 ### Kích hoạt DAG
 
@@ -84,23 +77,23 @@ CREATE TABLE books (
 
 - Checkpoint file: `checkpoints/openlibrary_checkpoint.txt`
 - Tự động lưu offset sau mỗi batch
-- Resume từ offset cuối cùng khi restart
+- Resume từ offset cuối cùng khi restart giữa chừng; crawl xong thì reset về 0 cho lần chạy sau
 
 ## Configuration
 
 Trong `scripts/crawl-data/crawl_openlibrary.py`:
 
 - `LIMIT = 100` - Records per API request
-- `TOTAL_RECORDS = 50000` - Total records to crawl
-- `CONCURRENCY = 5` - Concurrent requests
+- `OPENLIBRARY_TOTAL_RECORDS` (env) - Total records to crawl, 10000 in Docker
+- `CONCURRENCY = 4` - Concurrent requests
 - `MAX_BATCH_SIZE = 500` - Insert to DB every 500 records
-- `REQUEST_DELAY = 1.0` - Delay between requests (seconds)
+- `REQUEST_DELAY = 1.5` - Delay between requests (seconds)
 
 ## MySQL Connection
 
 Environment variables:
 - `MYSQL_HOST` (default: 'mysql')
 - `MYSQL_PORT` (default: 3306)
-- `MYSQL_USER` (default: 'admin')
-- `MYSQL_PASSWORD` (default: 'admin')
-- `MYSQL_DATABASE` (default: 'admin')
+- `MYSQL_USER` (required)
+- `MYSQL_PASSWORD` (required)
+- `MYSQL_DATABASE` (default: `project_db`)
