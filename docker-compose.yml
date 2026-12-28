@@ -3,14 +3,14 @@ services:
   mysql:
     image: mysql:8.0
     container_name: mysql-db
-    command: mysqld --local-infile=1
+    command: mysqld --local-infile=1 --server-id=1 --log-bin=mysql-bin --binlog-format=ROW --binlog-row-image=FULL
     environment:
-      MYSQL_ROOT_PASSWORD: admin
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD is required}
       MYSQL_DATABASE: project_db
-      MYSQL_USER: admin
-      MYSQL_PASSWORD: admin
+      MYSQL_USER: ${MYSQL_USER:?MYSQL_USER is required}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
     ports:
-      - "3306:3306"
+      - "127.0.0.1:3306:3306"
     volumes:
       - mysql_data:/var/lib/mysql
       - ./init-scripts:/docker-entrypoint-initdb.d
@@ -18,7 +18,7 @@ services:
     networks:
       - project-network
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-padmin"]
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u root -p$$MYSQL_ROOT_PASSWORD"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -31,7 +31,7 @@ services:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
     ports:
-      - "2181:2181"
+      - "127.0.0.1:2181:2181"
     networks:
       - project-network
     healthcheck:
@@ -44,20 +44,24 @@ services:
   kafka:
     image: confluentinc/cp-kafka:7.5.0
     container_name: kafka-broker
+    # A quick restart fails until Zookeeper expires the old broker session.
+    restart: on-failure
     depends_on:
       zookeeper:
         condition: service_healthy
     ports:
-      - "9092:9092"
-      - "9093:9093"
+      - "127.0.0.1:9092:9092"
+      - "127.0.0.1:9093:9093"
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://127.0.0.1:9093
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 2
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 2
     networks:
       - project-network
     healthcheck:
@@ -70,20 +74,24 @@ services:
   kafka-2:
     image: confluentinc/cp-kafka:7.5.0
     container_name: kafka-broker-2
+    # A quick restart fails until Zookeeper expires the old broker session.
+    restart: on-failure
     depends_on:
       zookeeper:
         condition: service_healthy
     ports:
-      - "9094:9094"
-      - "9095:9095"
+      - "127.0.0.1:9094:9094"
+      - "127.0.0.1:9095:9095"
     environment:
       KAFKA_BROKER_ID: 2
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-2:9094,PLAINTEXT_HOST://localhost:9095
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-2:9094,PLAINTEXT_HOST://127.0.0.1:9095
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 2
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 2
     networks:
       - project-network
     healthcheck:
@@ -104,18 +112,24 @@ services:
       mysql:
         condition: service_healthy
     ports:
-      - "8083:8083"
+      - "127.0.0.1:8083:8083"
     environment:
       BOOTSTRAP_SERVERS: kafka:9092,kafka-2:9094
       GROUP_ID: connect-cluster
       CONFIG_STORAGE_TOPIC: connect-configs
       OFFSET_STORAGE_TOPIC: connect-offsets
       STATUS_STORAGE_TOPIC: connect-status
-      CONFIG_STORAGE_REPLICATION_FACTOR: 2
-      OFFSET_STORAGE_REPLICATION_FACTOR: 2
-      STATUS_STORAGE_REPLICATION_FACTOR: 2
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 2
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 2
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 2
       KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
       VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      # Single worker: do not wait 5 minutes to resume after a broker outage
+      CONNECT_SCHEDULED_REBALANCE_MAX_DELAY_MS: 10000
+      CONNECT_CONFIG_PROVIDERS: env
+      CONNECT_CONFIG_PROVIDERS_ENV_CLASS: org.apache.kafka.common.config.provider.EnvVarConfigProvider
+      MYSQL_USER: ${MYSQL_USER:?MYSQL_USER is required}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
     restart: always
     networks:
       - project-network
@@ -127,14 +141,14 @@ services:
 
   # MinIO (S3-compatible object storage)
   minio:
-    image: minio/minio:latest
+    image: ${MINIO_IMAGE:?MINIO_IMAGE is required}
     container_name: minio-storage
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     environment:
-      MINIO_ROOT_USER: admin
-      MINIO_ROOT_PASSWORD: admin123
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}
     command: server /data --console-address ":9001"
     volumes:
       - minio_data:/data
@@ -148,26 +162,37 @@ services:
 
   # MinIO Client (to create buckets)
   minio-client:
-    image: minio/mc:latest
+    image: ${MINIO_MC_IMAGE:?MINIO_MC_IMAGE is required}
     container_name: minio-client
     depends_on:
       minio:
         condition: service_healthy
     entrypoint: /bin/sh
-    command: -c "mc alias set myminio http://minio:9000 admin admin123 && mc mb myminio/bronze myminio/silver myminio/gold myminio/lookup-data myminio/order-info --ignore-existing && mc ls myminio/bronze"
+    command: -c "mc alias set myminio http://minio:9000 $$MINIO_ROOT_USER $$MINIO_ROOT_PASSWORD && mc mb myminio/bronze myminio/silver myminio/gold myminio/lookup-data myminio/order-info --ignore-existing && mc ls myminio/bronze"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}
     networks:
       - project-network
     restart: on-failure
 
   # Apache Spark Master
   spark-master:
-    image: apache/spark:3.5.0
+    image: ${SPARK_IMAGE:?SPARK_IMAGE is required}
     container_name: spark-master
     environment:
       - SPARK_MODE=master
+      - MYSQL_HOST=mysql
+      - MYSQL_USER=${MYSQL_USER:?MYSQL_USER is required}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
+      - MYSQL_DATABASE=${MYSQL_DATABASE:-project_db}
+      - MINIO_ROOT_USER=${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}
+      - MINIO_ROOT_PASSWORD=${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}
+      - MINIO_ACCESS_KEY=${MINIO_ACCESS_KEY:-${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}}
+      - MINIO_SECRET_KEY=${MINIO_SECRET_KEY:-${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}}
     ports:
-      - "8080:8080"
-      - "7077:7077"
+      - "127.0.0.1:18080:8080"
+      - "127.0.0.1:7077:7077"
     networks:
       - project-network
     volumes:
@@ -177,7 +202,7 @@ services:
 
   # Apache Spark Worker
   spark-worker:
-    image: apache/spark:3.5.0
+    image: ${SPARK_IMAGE:?SPARK_IMAGE is required}
     container_name: spark-worker
     depends_on:
       - spark-master
@@ -185,8 +210,16 @@ services:
       - SPARK_MASTER=spark://spark-master:7077
       - SPARK_WORKER_MEMORY=2G
       - SPARK_WORKER_CORES=2
+      - MYSQL_HOST=mysql
+      - MYSQL_USER=${MYSQL_USER:?MYSQL_USER is required}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
+      - MYSQL_DATABASE=${MYSQL_DATABASE:-project_db}
+      - MINIO_ROOT_USER=${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}
+      - MINIO_ROOT_PASSWORD=${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}
+      - MINIO_ACCESS_KEY=${MINIO_ACCESS_KEY:-${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}}
+      - MINIO_SECRET_KEY=${MINIO_SECRET_KEY:-${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}}
     ports:
-      - "8081:8081"
+      - "127.0.0.1:8081:8081"
     networks:
       - project-network
     volumes:
@@ -199,47 +232,50 @@ services:
     image: postgres:14
     container_name: airflow-postgres
     environment:
-      POSTGRES_USER: airflow
-      POSTGRES_PASSWORD: airflow
-      POSTGRES_DB: airflow
-    ports:
-      - "5432:5432"
+      POSTGRES_USER: ${AIRFLOW_DB_USER:?AIRFLOW_DB_USER is required}
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD:?AIRFLOW_DB_PASSWORD is required}
+      POSTGRES_DB: ${AIRFLOW_DB_NAME:?AIRFLOW_DB_NAME is required}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     networks:
       - project-network
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "airflow"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER"]
       interval: 10s
       timeout: 5s
       retries: 5
 
   # Apache Airflow Webserver
   airflow-webserver:
-    image: apache/airflow:2.7.2
+    image: ${AIRFLOW_IMAGE:?AIRFLOW_IMAGE is required}
     container_name: airflow-webserver
     depends_on:
       postgres:
         condition: service_healthy
     environment:
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
-      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
-      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-9mQjGmQ3a4WQxlpnPJJ4jQq8RNVsSg1DqgO1q7E9Yp8=}
-      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET_KEY:-library-project-dev-secret-key}
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER:?AIRFLOW_DB_USER is required}:${AIRFLOW_DB_PASSWORD:?AIRFLOW_DB_PASSWORD is required}@postgres/${AIRFLOW_DB_NAME:?AIRFLOW_DB_NAME is required}
+      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?AIRFLOW_FERNET_KEY is required}
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET_KEY:?AIRFLOW_WEBSERVER_SECRET_KEY is required}
       HTTP_PROXY: ${HTTP_PROXY:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
       NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,mysql,postgres,redis,kafka,kafka-2,minio}
+      MYSQL_HOST: mysql
+      MYSQL_USER: ${MYSQL_USER:?MYSQL_USER is required}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-project_db}
+      MYSQL_PORT: 3306
       OPENLIBRARY_TOTAL_RECORDS: ${OPENLIBRARY_TOTAL_RECORDS:-10000}
-      OPENLIBRARY_API_RETRIES: ${OPENLIBRARY_API_RETRIES:-2}
+      OPENLIBRARY_API_RETRIES: ${OPENLIBRARY_API_RETRIES:-5}
       AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
       AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
       AIRFLOW__API__AUTH_BACKENDS: 'airflow.api.auth.backend.basic_auth'
       _AIRFLOW_DB_UPGRADE: 'true'
       _AIRFLOW_WWW_USER_CREATE: 'true'
-      _AIRFLOW_WWW_USER_USERNAME: admin
-      _AIRFLOW_WWW_USER_PASSWORD: admin
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_USER:?AIRFLOW_USER is required}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_PASSWORD:?AIRFLOW_PASSWORD is required}
     ports:
-      - "8082:8080"
+      - "127.0.0.1:8082:8080"
     volumes:
       - ./airflow/dags:/opt/airflow/dags
       - ./airflow/logs:/opt/airflow/logs
@@ -247,28 +283,32 @@ services:
       - ./scripts:/opt/scripts
       - ./checkpoints:/opt/checkpoints
       - ./jars:/opt/airflow/jars
-      - ./requirements.txt:/opt/requirements.txt
     networks:
       - project-network
-    command: webserver
+    command: bash -c "pip install --no-cache-dir aiohttp==3.14.4 mysql-connector-python==9.1.0 && exec airflow webserver"
 
   # Apache Airflow Scheduler
   airflow-scheduler:
-    image: apache/airflow:2.7.2
+    image: ${AIRFLOW_IMAGE:?AIRFLOW_IMAGE is required}
     container_name: airflow-scheduler
     depends_on:
       postgres:
         condition: service_healthy
     environment:
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
-      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
-      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-9mQjGmQ3a4WQxlpnPJJ4jQq8RNVsSg1DqgO1q7E9Yp8=}
-      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET_KEY:-library-project-dev-secret-key}
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER:?AIRFLOW_DB_USER is required}:${AIRFLOW_DB_PASSWORD:?AIRFLOW_DB_PASSWORD is required}@postgres/${AIRFLOW_DB_NAME:?AIRFLOW_DB_NAME is required}
+      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?AIRFLOW_FERNET_KEY is required}
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET_KEY:?AIRFLOW_WEBSERVER_SECRET_KEY is required}
       HTTP_PROXY: ${HTTP_PROXY:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
       NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,mysql,postgres,redis,kafka,kafka-2,minio}
+      MYSQL_HOST: mysql
+      MYSQL_USER: ${MYSQL_USER:?MYSQL_USER is required}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-project_db}
+      MYSQL_PORT: 3306
       OPENLIBRARY_TOTAL_RECORDS: ${OPENLIBRARY_TOTAL_RECORDS:-10000}
-      OPENLIBRARY_API_RETRIES: ${OPENLIBRARY_API_RETRIES:-2}
+      OPENLIBRARY_API_RETRIES: ${OPENLIBRARY_API_RETRIES:-5}
       AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
       AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
     volumes:
@@ -278,19 +318,18 @@ services:
       - ./scripts:/opt/scripts
       - ./checkpoints:/opt/checkpoints
       - ./jars:/opt/airflow/jars
-      - ./requirements.txt:/opt/requirements.txt
     networks:
       - project-network
-    command: scheduler
+    command: bash -c "pip install --no-cache-dir aiohttp==3.14.4 mysql-connector-python==9.1.0 && exec airflow scheduler"
 
   # Kafka UI (for monitoring)
   kafka-ui:
-    image: provectuslabs/kafka-ui:latest
+    image: ${KAFKA_UI_IMAGE:?KAFKA_UI_IMAGE is required}
     container_name: kafka-ui
     depends_on:
       - kafka
     ports:
-      - "8084:8080"
+      - "127.0.0.1:8084:8080"
     environment:
       KAFKA_CLUSTERS_0_NAME: local
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092,kafka-2:9094
@@ -305,7 +344,7 @@ services:
     image: redis:7-alpine
     container_name: redis-cache
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     command: redis-server --appendonly yes
     volumes:
       - redis_data:/data

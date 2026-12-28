@@ -1,4 +1,7 @@
+# Local secrets/config. Keep .env.example tracked.
 .env
+.env.*
+!.env.example
 *.log
 logs/*
 !logs/.gitkeep
@@ -6,16 +9,25 @@ airflow/logs/*
 !airflow/logs/.gitkeep
 checkpoints/*
 !checkpoints/.gitkeep
+.pytest_cache/
+.coverage
+htmlcov/
 .idea/
 .vscode/
 .serena/
 __pycache__/
+**/__pycache__/
 *.pyc
 *.pyo
 *.pyd
 .Python
 env/
 venv/
+.venv/
 .DS_Store
 
 jars/
+*.jar
+spark-warehouse/
+derby.log
+metastore_db/

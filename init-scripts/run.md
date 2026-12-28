@@ -24,6 +24,21 @@ CMD cung khong dung backtick PowerShell. De don gian, tat ca lenh ben duoi de 1 
 cd /d D:\Data\Library_project
 ```
 
+Dev defaults trong `.env` hien tai:
+
+```cmd
+set MYSQL_USER=admin
+set MYSQL_PASSWORD=admin
+set MYSQL_ROOT_PASSWORD=admin
+set MYSQL_DATABASE=project_db
+set MINIO_ROOT_USER=admin
+set MINIO_ROOT_PASSWORD=<minio-password>
+set AIRFLOW_USER=admin
+set AIRFLOW_PASSWORD=admin
+```
+
+Neu mo CMD moi, block tren chi dung cho scripts local. Cac lenh `docker exec mysql...` ben duoi da viet truc tiep `admin/admin` de copy-paste khong phu thuoc bien CMD.
+
 ---
 
 ## 1. Cai Python Dependencies
@@ -47,6 +62,17 @@ passed
 ---
 
 ## 2. Start Toan Bo Docker Services
+
+Docker Compose doc `.env` tu project root. Neu chua co `.env`, copy `.env.example` va dien credentials truoc khi start:
+
+```cmd
+copy .env.example .env
+```
+
+Trong Docker:
+- Airflow crawler dung `MYSQL_HOST=mysql` tu `docker-compose.yml`.
+- Spark batch dung `MYSQL_HOST=mysql` va MinIO env tu `docker-compose.yml`.
+- Local CMD scripts dung env trong shell, vi du `set MYSQL_HOST=localhost`.
 
 ```cmd
 docker compose up -d
@@ -223,13 +249,6 @@ admin / admin
 docker exec mysql-db mysql -uadmin -padmin project_db -e "SELECT COUNT(*) AS books FROM books; SELECT id, work_key, title, author_name, first_publish_year, unit_price FROM books LIMIT 10;"
 ```
 
-Neu thay `Offline Book ...`, nghia la offline fallback dang bat. Muon data that, can de env:
-
-```env
-OPENLIBRARY_FORCE_OFFLINE=false
-OPENLIBRARY_OFFLINE_FALLBACK=false
-```
-
 Sau do restart Airflow:
 
 ```cmd
@@ -282,7 +301,7 @@ docker exec -u root spark-master sh -c "mkdir -p /home/spark/.ivy2/cache /home/s
 ### 9.2 Bronze
 
 ```cmd
-docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/bronze_layer.py
+docker exec spark-master /opt/spark/bin/spark-submit --conf spark.jars.ivy=/tmp/.ivy2 --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/bronze_layer.py
 ```
 
 Output:
@@ -298,7 +317,7 @@ s3a://bronze/books
 ### 9.3 Silver
 
 ```cmd
-docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/silver_layer.py
+docker exec spark-master /opt/spark/bin/spark-submit --conf spark.jars.ivy=/tmp/.ivy2 --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/silver_layer.py
 ```
 
 Output:
@@ -313,7 +332,7 @@ s3a://silver/payment_method
 ### 9.4 Gold
 
 ```cmd
-docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/gold_layer.py
+docker exec spark-master /opt/spark/bin/spark-submit --conf spark.jars.ivy=/tmp/.ivy2 --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/gold_layer.py
 ```
 
 Output:
@@ -345,7 +364,7 @@ Mo CMD moi:
 
 ```cmd
 cd /d D:\Data\Library_project
-set KAFKA_BOOTSTRAP=localhost:9093,localhost:9095
+set KAFKA_BOOTSTRAP=127.0.0.1:9093,127.0.0.1:9095
 set REDIS_HOST=localhost
 python scripts\real-time\order.py
 ```
@@ -368,7 +387,7 @@ Mo CMD moi:
 
 ```cmd
 cd /d D:\Data\Library_project
-set KAFKA_BOOTSTRAP=localhost:9093,localhost:9095
+set KAFKA_BOOTSTRAP=127.0.0.1:9093,127.0.0.1:9095
 set REDIS_HOST=localhost
 python scripts\real-time\order_details.py
 ```
@@ -465,7 +484,7 @@ docker exec redis-cache redis-cli -n 1 KEYS "ordered_products:*"
 docker exec redis-cache redis-cli -n 1 KEYS "order_status:*"
 ```
 
-Sau khi order complete, `order_info:*` va `ordered_products:*` co the da bi xoa. `order_status:*` giu trang thai dedup `completed`.
+Sau khi order complete, cac key duoc giu 8 ngay de xu ly order bi sua. `order_status:*` co dang `completed:<hash>`.
 
 ---
 
@@ -513,7 +532,7 @@ MinIO UI:
 
 ```txt
 http://localhost:9001
-admin / admin123
+admin / <minio-password>
 ```
 
 Buckets:
@@ -596,13 +615,13 @@ curl -X POST http://localhost:8083/connectors -H "Content-Type: application/json
 Sai trong CMD:
 
 ```cmd
-$env:KAFKA_BOOTSTRAP='localhost:9093,localhost:9095'
+$env:KAFKA_BOOTSTRAP='127.0.0.1:9093,127.0.0.1:9095'
 ```
 
 Dung trong CMD:
 
 ```cmd
-set KAFKA_BOOTSTRAP=localhost:9093,localhost:9095
+set KAFKA_BOOTSTRAP=127.0.0.1:9093,127.0.0.1:9095
 ```
 
 ### 17.2 PowerShell Multiline Khac CMD
@@ -694,9 +713,9 @@ python scripts\database\load_file.py
 set MAX_ORDERS=1000
 set ORDER_SLEEP_SECONDS=0
 python scripts\database\generate_orders.py
-docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/bronze_layer.py
-docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/silver_layer.py
-docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/gold_layer.py
+docker exec spark-master /opt/spark/bin/spark-submit --conf spark.jars.ivy=/tmp/.ivy2 --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/bronze_layer.py
+docker exec spark-master /opt/spark/bin/spark-submit --conf spark.jars.ivy=/tmp/.ivy2 --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/silver_layer.py
+docker exec spark-master /opt/spark/bin/spark-submit --conf spark.jars.ivy=/tmp/.ivy2 --master spark://spark-master:7077 --packages org.apache.hadoop:hadoop-aws:3.3.4,mysql:mysql-connector-java:8.0.33 /opt/scripts/batch/gold_layer.py
 ```
 
 Realtime consumers phai chay o terminal rieng, khong nam trong checklist 1 lan duy nhat.
