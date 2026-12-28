@@ -6,7 +6,7 @@ CREATE TABLE IF NOT EXISTS customers (
     name VARCHAR(255) NOT NULL,
     phone_number VARCHAR(50),
     tier VARCHAR(50),
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     INDEX idx_name (name),
     INDEX idx_tier (tier)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS orders (
     store_id INT,
     payment_method_id INT,
     num_products INT,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     FOREIGN KEY (customer_id) REFERENCES customers(id) ON DELETE CASCADE,
     FOREIGN KEY (payment_method_id) REFERENCES payment_method(id) ON DELETE SET NULL,
     INDEX idx_customer_id (customer_id),
@@ -48,7 +49,6 @@ CREATE TABLE IF NOT EXISTS books (
     unit_price DECIMAL(10, 2),
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-    INDEX idx_work_key (work_key),
     INDEX idx_author_name (author_name(255)),
     INDEX idx_first_publish_year (first_publish_year),
     INDEX idx_unit_price (unit_price)
@@ -62,7 +62,10 @@ CREATE TABLE IF NOT EXISTS order_details (
     quantity INT NOT NULL,
     subtotal DECIMAL(10, 2),
     is_suggestion BOOLEAN DEFAULT FALSE,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE,
+    FOREIGN KEY (product_id) REFERENCES books(id) ON DELETE SET NULL,
     INDEX idx_order_id (order_id),
     INDEX idx_product_id (product_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

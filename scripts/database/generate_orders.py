@@ -10,7 +10,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 from contextlib import contextmanager
 
 import mysql.connector
@@ -24,7 +24,10 @@ from scripts.utils import get_mysql_config
 fake = Faker()
 
 # Configuration to connect to MySQL database
-MYSQL_CONFIG = get_mysql_config()
+# UTC session keeps orders.timestamp consistent with server-generated columns.
+MYSQL_CONFIG = {**get_mysql_config(), 'time_zone': '+00:00'}
+
+MAX_CONSECUTIVE_FAILURES = 10
 
 
 @contextmanager
@@ -92,9 +95,10 @@ def main():
         print(f"Starting order generation... (Max: {MAX_ORDERS:,} orders)\n")
 
         order_count = 0
+        consecutive_failures = 0
         while order_count < MAX_ORDERS:
             order_id = fake.uuid4()
-            timestamp = datetime.now()
+            timestamp = datetime.now(timezone.utc).replace(tzinfo=None)
             customer_id = random.randint(1, 1000000)
             store_id = random.randint(1, 1000)
             payment_method_id = random.randint(1, 12)  # 12 payment methods in database
@@ -103,13 +107,13 @@ def main():
 
             try:
                 create_order(cursor, order_id, timestamp, customer_id, store_id, payment_method_id, num_products)
-                for product_id, quantity, subtotal in order_items:
-                    cursor.execute(
-                        "INSERT INTO order_details (order_id, product_id, quantity, subtotal, is_suggestion) VALUES (%s, %s, %s, %s, %s)",
-                        (order_id, product_id, quantity, subtotal, False)
-                    )
+                cursor.executemany(
+                    "INSERT INTO order_details (order_id, product_id, quantity, subtotal, is_suggestion) VALUES (%s, %s, %s, %s, %s)",
+                    [(order_id, product_id, quantity, subtotal, False) for product_id, quantity, subtotal in order_items]
+                )
                 conn.commit()
                 order_count += 1
+                consecutive_failures = 0
                 
                 # Progress indicator
                 if order_count % 100 == 0:
@@ -120,6 +124,11 @@ def main():
             except Exception as insert_err:
                 conn.rollback()
                 print(f"Failed to insert order {order_id}: {insert_err}")
+                consecutive_failures += 1
+                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                    raise RuntimeError(
+                        f"Stopped after {consecutive_failures} consecutive insert failures"
+                    ) from insert_err
 
             if ORDER_SLEEP_SECONDS > 0:
                 time.sleep(ORDER_SLEEP_SECONDS)
@@ -134,3 +143,4 @@ if __name__ == "__main__":
         print("\n\nStopped order generation")
     except Exception as e:
         print(f"\nError: {e}")
+        sys.exit(1)
