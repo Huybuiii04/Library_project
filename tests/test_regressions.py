@@ -451,5 +451,3 @@ def test_openlibrary_empty_page_is_retried():
         crawler.asyncio = real_asyncio
 
 
-def test_thu_ci():
-    assert 1 == 2
