@@ -40,19 +40,25 @@ def create_spark_session() -> SparkSession:
         .config("spark.executor.cores", "2") \
         .config("spark.cores.max", "4") \
         .config("spark.hadoop.fs.s3a.endpoint", "http://minio:9000") \
-        .config("spark.hadoop.fs.s3a.access.key", "admin") \
-        .config("spark.hadoop.fs.s3a.secret.key", "admin123") \
+        .config("spark.hadoop.fs.s3a.access.key", os.getenv("MINIO_ACCESS_KEY") or os.environ["MINIO_ROOT_USER"]) \
+        .config("spark.hadoop.fs.s3a.secret.key", os.getenv("MINIO_SECRET_KEY") or os.environ["MINIO_ROOT_PASSWORD"]) \
         .config("spark.hadoop.fs.s3a.path.style.access", "true") \
         .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem") \
         .config("spark.sql.adaptive.enabled", "true") \
         .getOrCreate()
 
 
+def read_current_bronze(spark: SparkSession, table: str):
+    """Read a Bronze table without rows that were deleted in MySQL."""
+    source_keys = spark.read.parquet(f"s3a://bronze/source_keys/{table}")
+    return spark.read.parquet(f"s3a://bronze/{table}").join(source_keys, "id", "left_semi")
+
+
 def silver_clean_orders(spark: SparkSession):
     """Clean and deduplicate orders for Silver layer"""
     logger.info("=== [SILVER] Cleaning orders ===")
     
-    bronze_orders = spark.read.parquet("s3a://bronze/orders")
+    bronze_orders = read_current_bronze(spark, "orders")
     
     # Deduplication based on order id (keep most recent)
     window_spec = Window.partitionBy("id").orderBy(col("bronze_ingestion_time").desc())
@@ -84,10 +90,10 @@ def silver_clean_order_details(spark: SparkSession):
     """Clean order_details for Silver layer"""
     logger.info("=== [SILVER] Cleaning order_details ===")
     
-    bronze_order_details = spark.read.parquet("s3a://bronze/order_details")
+    bronze_order_details = read_current_bronze(spark, "order_details")
     
-    # Deduplication
-    window_spec = Window.partitionBy("order_id", "product_id").orderBy(col("bronze_ingestion_time").desc())
+    # Deduplicate by source row id; same order can include the same product multiple times.
+    window_spec = Window.partitionBy("id").orderBy(col("bronze_ingestion_time").desc())
     
     silver_order_details = bronze_order_details \
         .withColumn("row_num", row_number().over(window_spec)) \
@@ -102,9 +108,9 @@ def silver_clean_order_details(spark: SparkSession):
         silver_order_details = silver_order_details.withColumn("quantity", lit(1))
 
     if "subtotal" in silver_order_details.columns:
-        silver_order_details = silver_order_details.withColumn("subtotal", coalesce(col("subtotal"), lit(0.0)))
+        silver_order_details = silver_order_details.withColumn("subtotal", coalesce(col("subtotal"), lit(0).cast("decimal(10,2)")))
     else:
-        silver_order_details = silver_order_details.withColumn("subtotal", lit(0.0))
+        silver_order_details = silver_order_details.withColumn("subtotal", lit(0).cast("decimal(10,2)"))
     
     output_path = "s3a://silver/order_details"
     
@@ -122,7 +128,7 @@ def silver_clean_customers(spark: SparkSession):
     """Clean customers for Silver layer"""
     logger.info("=== [SILVER] Cleaning customers ===")
     
-    bronze_customers = spark.read.parquet("s3a://bronze/customers")
+    bronze_customers = read_current_bronze(spark, "customers")
     
     # Deduplication by id (not customer_id)
     window_spec = Window.partitionBy("id").orderBy(col("bronze_ingestion_time").desc())
@@ -169,6 +175,29 @@ def silver_clean_payment_method(spark: SparkSession):
     return silver_payment
 
 
+def silver_clean_books(spark: SparkSession):
+    """Clean books for Silver product dimension."""
+    logger.info("=== [SILVER] Cleaning books ===")
+
+    bronze_books = spark.read.parquet("s3a://bronze/books")
+    window_spec = Window.partitionBy("id").orderBy(col("bronze_ingestion_time").desc())
+
+    silver_books = bronze_books \
+        .withColumn("row_num", row_number().over(window_spec)) \
+        .filter(col("row_num") == 1) \
+        .drop("row_num") \
+        .withColumn("silver_processed_time", current_timestamp()) \
+        .withColumnRenamed("id", "product_id")
+
+    output_path = "s3a://silver/books"
+    silver_books.write.mode("overwrite").parquet(output_path)
+
+    count = silver_books.count()
+    logger.info(f"[SILVER] Books cleaned: {count} records -> {output_path}")
+
+    return silver_books
+
+
 def main():
     """Main Silver layer execution"""
     logger.info("\n" + "="*70)
@@ -184,6 +213,7 @@ def main():
         silver_clean_order_details(spark)
         silver_clean_customers(spark)
         silver_clean_payment_method(spark)
+        silver_clean_books(spark)
         
         logger.info("\n" + "="*70)
         logger.info("SILVER LAYER COMPLETED SUCCESSFULLY")
