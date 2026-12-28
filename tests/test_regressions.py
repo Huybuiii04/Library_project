@@ -449,3 +449,7 @@ def test_openlibrary_empty_page_is_retried():
         assert asyncio.run(crawler.fetch_books(session, 100)) == []
     finally:
         crawler.asyncio = real_asyncio
+
+
+def test_thu_ci():
+    assert 1 == 2
